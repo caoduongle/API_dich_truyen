@@ -181,8 +181,26 @@ export async function executeSingleChapterTranslation({
 
   let currentKeyIndex = startKeyIndex;
   let firstDraft = '';
+  const waitLogHistory = new Map<string, { timestamp: number; waitSec: number }>();
+  const WAIT_LOG_COALESCE_WINDOW_MS = 3_000;
+
   const createWaitLogger = (stageLabel: string) => (info: GeminiWaitStatusInfo) => {
+    if (info.silent) {
+      return;
+    }
     const waitSec = Math.max(1, Math.ceil(info.waitMs / 1000));
+    const now = Date.now();
+    const coalescingKey = `${info.kind}::${info.nextKeyIndex ?? -1}`;
+    const prev = waitLogHistory.get(coalescingKey);
+    if (
+      prev &&
+      now - prev.timestamp < WAIT_LOG_COALESCE_WINDOW_MS &&
+      Math.abs(waitSec - prev.waitSec) <= 2
+    ) {
+      return;
+    }
+    waitLogHistory.set(coalescingKey, { timestamp: now, waitSec });
+
     const keyNote = typeof info.nextKeyIndex === 'number' ? ` (khóa kế #${info.nextKeyIndex + 1})` : '';
     if (info.kind === 'proactive_pacing') {
       addLog(
@@ -329,6 +347,7 @@ export async function executeSingleChapterTranslation({
       throw Object.assign(new Error(err?.message || 'Lỗi dịch thô từ hệ thống AI trực tiếp.'), {
         isOverload,
         code: isAllKeysExhausted ? 'ALL_KEYS_EXHAUSTED' : err?.code,
+        ...(err?.category ? { category: err.category } : {}),
       });
     }
 
@@ -440,6 +459,7 @@ export async function executeSingleChapterTranslation({
           {
             isOverload,
             code: isAllKeysExhausted ? 'ALL_KEYS_EXHAUSTED' : err?.code,
+            ...(err?.category ? { category: err.category } : {}),
           }
         );
       }

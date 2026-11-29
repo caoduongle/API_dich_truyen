@@ -17,6 +17,7 @@ import {
   buildAllKeysUnavailableError,
   inspectKeyPoolCooldown,
   waitWithAbort,
+  acquireRpmWakeupSlot,
   createServiceOverloadError,
 } from './geminiKeyScheduler';
 
@@ -48,10 +49,12 @@ async function executeLogicalGeminiCallWithRecovery(
   };
 
   const maxCooldownWaits = options.maxCooldownWaits ?? RATE_LIMIT_RECOVERY_CONFIG.MAX_COOLDOWN_WAITS_PER_CHAPTER;
+  const maxTotalRpmWaitMs = options.maxTotalRpmWaitMs ?? RATE_LIMIT_RECOVERY_CONFIG.MAX_TOTAL_RPM_WAIT_MS_PER_CALL;
   const maxOverloadRetries = options.maxOverloadRetries ?? AI_SERVICE_CONFIG.MAX_OVERLOAD_RETRIES;
 
   let proactiveWaitCount = 0;
   let passiveCooldownWaits = 0;
+  let totalRpmWaitMs = 0;
   let overloadRetries = 0;
 
   while (true) {
@@ -96,16 +99,27 @@ async function executeLogicalGeminiCallWithRecovery(
             nextKeyIndex: pool.nextRecoveringKeyIndex >= 0 ? pool.nextRecoveringKeyIndex : undefined,
           });
           await waitWithAbort(waitMs, options.signal);
+          const staggerMs = await acquireRpmWakeupSlot(options.signal);
+          if (staggerMs > 0) {
+            options.onWaitStatus?.({
+              kind: 'proactive_pacing',
+              waitMs: staggerMs,
+              attempt: proactiveWaitCount,
+              reason: err.message,
+              nextKeyIndex: pool.nextRecoveringKeyIndex >= 0 ? pool.nextRecoveringKeyIndex : undefined,
+              silent: true,
+            });
+          }
           continue;
         }
 
-        // Nhịp chờ bị động sau khi thực sự chạm cooldown 429 RPM từ nhà cung cấp: có trần an toàn
+        // Nhịp chờ bị động sau khi thực sự chạm cooldown 429 RPM từ nhà cung cấp: hỗ trợ phục hồi liên tục theo ngân sách thời gian
         if (autoWait && pool.hasRecoverableCooldown && pool.minCooldownRemainingMs > 0) {
-          if (passiveCooldownWaits >= maxCooldownWaits) {
+          const waitMs = pool.minCooldownRemainingMs;
+          if (passiveCooldownWaits >= maxCooldownWaits || totalRpmWaitMs + waitMs > maxTotalRpmWaitMs) {
             throw err;
           }
           passiveCooldownWaits++;
-          const waitMs = pool.minCooldownRemainingMs;
           options.onWaitStatus?.({
             kind: 'rate_limit_cooldown',
             waitMs,
@@ -115,6 +129,18 @@ async function executeLogicalGeminiCallWithRecovery(
             nextKeyIndex: pool.nextRecoveringKeyIndex >= 0 ? pool.nextRecoveringKeyIndex : undefined,
           });
           await waitWithAbort(waitMs, options.signal);
+          const staggerMs = await acquireRpmWakeupSlot(options.signal);
+          totalRpmWaitMs += waitMs + staggerMs;
+          if (staggerMs > 0) {
+            options.onWaitStatus?.({
+              kind: 'proactive_pacing',
+              waitMs: staggerMs,
+              attempt: passiveCooldownWaits,
+              reason: err.message,
+              nextKeyIndex: pool.nextRecoveringKeyIndex >= 0 ? pool.nextRecoveringKeyIndex : undefined,
+              silent: true,
+            });
+          }
           continue;
         }
 

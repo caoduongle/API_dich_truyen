@@ -6,12 +6,85 @@
 import { localQuotaTracker, hashApiKey, type PoolCooldownAnalysis, type KeyHealthOptions } from '../localQuotaTracker';
 import { getStoredCustomLimits } from '../../utils/customLimitsStorage';
 import { CustomLimit } from '../../types/quota';
+import { RATE_LIMIT_RECOVERY_CONFIG } from '../../config/constants';
 import { GeminiRequestError } from './types';
 
 function createAbortError(message = 'Quá trình đã bị hủy bởi người dùng.'): Error {
   const err = new Error(message);
   err.name = 'AbortError';
   return err;
+}
+
+let wakeupGateTail: Promise<void> = Promise.resolve();
+let lastWakeupSlotAt = 0;
+
+/**
+ * Đặt lại hàng đợi đánh thức RPM về trạng thái sạch cho unit test.
+ */
+export function resetRpmWakeupGateForTests(): void {
+  wakeupGateTail = Promise.resolve();
+  lastWakeupSlotAt = 0;
+}
+
+/**
+ * Hàng đợi giãn nhịp FIFO ngăn nhiều yêu cầu cùng thức dậy tại 1 mili-giây sau cooldown RPM ("thundering herd").
+ * Trả về số mili-giây thực tế đã chờ thêm do lệch nhịp.
+ */
+export async function acquireRpmWakeupSlot(
+  signal?: AbortSignal,
+  staggerMs: number = RATE_LIMIT_RECOVERY_CONFIG.WAKEUP_STAGGER_MS
+): Promise<number> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  const prevTicket = wakeupGateTail;
+  let releaseGate!: () => void;
+  wakeupGateTail = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+
+  try {
+    if (signal) {
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(createAbortError());
+          return;
+        }
+        const onAbort = () => reject(createAbortError());
+        signal.addEventListener('abort', onAbort, { once: true });
+        prevTicket
+          .catch(() => {})
+          .finally(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          });
+      });
+    } else {
+      await prevTicket.catch(() => {});
+    }
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
+    const now = Date.now();
+    const safeStagger = Number.isFinite(staggerMs) && staggerMs > 0 ? staggerMs : 0;
+    const maxStaggerLookahead = safeStagger > 0 ? safeStagger * 20 : 0;
+    // Bảo vệ khi đồng hồ hệ thống lùi lại (NTP / sleep / đổi fake timers giữa các bài test)
+    const effectivePrevSlot =
+      lastWakeupSlotAt > now + maxStaggerLookahead ? 0 : lastWakeupSlotAt;
+    const scheduledAt =
+      effectivePrevSlot > 0 ? Math.max(now, effectivePrevSlot + safeStagger) : now;
+    const delayMs = Math.max(0, scheduledAt - now);
+    lastWakeupSlotAt = scheduledAt;
+
+    if (delayMs > 0) {
+      await waitWithAbort(delayMs, signal);
+    }
+    return delayMs;
+  } finally {
+    releaseGate();
+  }
 }
 
 /**

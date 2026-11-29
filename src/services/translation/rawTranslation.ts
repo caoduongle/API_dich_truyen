@@ -31,8 +31,10 @@ import {
 } from './types';
 import {
   classifyTranslationOutcome,
+  createLinkedAbortScope,
   isNonSplittableInfrastructureError,
 } from './translationValidation';
+import { RATE_LIMIT_RECOVERY_CONFIG } from '../../config/constants';
 import {
   normalizeTranslatedPunctuation,
   realignParagraphStructure,
@@ -444,48 +446,73 @@ export async function rawWithContentSplitDirect(
     if (chunks.length > 1) {
       verifySourceCoverage(text, chunks);
       const rawChunkSlices = sliceRawSourceChunks(text, params.rawSourceText, chunks);
+      const preSplitScope = createLinkedAbortScope(params.signal);
+      const preSplitConcurrency =
+        params.concurrencyLimit ?? RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY;
+      let firstFatalError: unknown = null;
 
-      const results = await mapWithConcurrencyLimit(
-        chunks,
-        params.concurrencyLimit || 2,
-        async (chunk, i) => {
-          if (params.signal?.aborted) {
-            const abortErr = new Error('Quá trình dịch đã bị hủy bởi người dùng.');
-            abortErr.name = 'AbortError';
-            throw abortErr;
+      let results: DirectRawTranslationResult[];
+      try {
+        results = await mapWithConcurrencyLimit(
+          chunks,
+          preSplitConcurrency,
+          async (chunk, i) => {
+            if (preSplitScope.signal.aborted) {
+              const abortErr = new Error('Quá trình dịch đã bị hủy bởi người dùng.');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
+
+            const elapsed = getActiveElapsedMs();
+            const remainingDeadlineMs = typeof params.cumulativeTimeoutMs === 'number'
+              ? Math.max(0, params.cumulativeTimeoutMs - elapsed)
+              : undefined;
+
+            const staggeredKey = Array.isArray(apiKeys) && apiKeys.length > 0
+              ? (startKeyIndex + i) % apiKeys.length
+              : startKeyIndex;
+
+            const chunkContinuity =
+              i > 0
+                ? {
+                    previousSourceTail: buildContinuityTail(chunks[i - 1], 350),
+                    sourceKind: 'previous-chunk' as const,
+                  }
+                : params.continuity;
+
+            try {
+              return await rawWithContentSplitDirect(
+                {
+                  ...paramsWithWaitTracking,
+                  signal: preSplitScope.signal,
+                  concurrencyLimit: RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY,
+                  text: chunk,
+                  rawSourceText: rawChunkSlices[i],
+                  startKeyIndex: staggeredKey,
+                  cumulativeTimeoutMs: remainingDeadlineMs,
+                  ...(chunkContinuity ? { continuity: chunkContinuity } : {}),
+                },
+                0,
+                true
+              );
+            } catch (branchErr: unknown) {
+              if (
+                !firstFatalError &&
+                isNonSplittableInfrastructureError(branchErr) &&
+                (branchErr as { name?: string })?.name !== 'AbortError'
+              ) {
+                firstFatalError = branchErr;
+              }
+              preSplitScope.abort(branchErr);
+              throw branchErr;
+            }
           }
-
-          const elapsed = getActiveElapsedMs();
-          const remainingDeadlineMs = typeof params.cumulativeTimeoutMs === 'number'
-            ? Math.max(0, params.cumulativeTimeoutMs - elapsed)
-            : undefined;
-
-          const staggeredKey = Array.isArray(apiKeys) && apiKeys.length > 0
-            ? (startKeyIndex + i) % apiKeys.length
-            : startKeyIndex;
-
-          const chunkContinuity =
-            i > 0
-              ? {
-                  previousSourceTail: buildContinuityTail(chunks[i - 1], 350),
-                  sourceKind: 'previous-chunk' as const,
-                }
-              : params.continuity;
-
-          return await rawWithContentSplitDirect(
-            {
-              ...paramsWithWaitTracking,
-              text: chunk,
-              rawSourceText: rawChunkSlices[i],
-              startKeyIndex: staggeredKey,
-              cumulativeTimeoutMs: remainingDeadlineMs,
-              ...(chunkContinuity ? { continuity: chunkContinuity } : {}),
-            },
-            0,
-            true
-          );
-        }
-      );
+        );
+      } catch (err) {
+        throw firstFatalError ?? err;
+      } finally {
+        preSplitScope.dispose();
+      }
 
       const translatedChunks = results.map((r) => r.rawTranslation);
       const discoveredEntitiesAll = results.flatMap((r) => r.discoveredEntities || []);
@@ -607,7 +634,7 @@ export async function rawWithContentSplitDirect(
     }
 
     const outcome = classifyTranslationOutcome(error);
-    if (!outcome.canSplitRetry) {
+    if (!outcome.canSplitRetry || params.signal?.aborted || isNonSplittableInfrastructureError(error)) {
       throw error;
     }
 
@@ -628,60 +655,88 @@ export async function rawWithContentSplitDirect(
           tier: 'split',
         });
 
-        const results = await mapWithConcurrencyLimit(
-          chunks,
-          params.concurrencyLimit || 2,
-          async (chunk, i) => {
-            if (params.signal?.aborted) {
-              const abortErr = new Error('Quá trình dịch đã bị hủy bởi người dùng.');
-              abortErr.name = 'AbortError';
-              throw abortErr;
+        const splitScope = createLinkedAbortScope(params.signal);
+        const splitConcurrency =
+          retryDepth === 0
+            ? (params.concurrencyLimit ?? RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY)
+            : RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY;
+        let firstFatalError: unknown = null;
+
+        let results: DirectRawTranslationResult[];
+        try {
+          results = await mapWithConcurrencyLimit(
+            chunks,
+            splitConcurrency,
+            async (chunk, i) => {
+              if (splitScope.signal.aborted) {
+                const abortErr = new Error('Quá trình dịch đã bị hủy bởi người dùng.');
+                abortErr.name = 'AbortError';
+                throw abortErr;
+              }
+
+              const elapsed = getActiveElapsedMs();
+              const remainingDeadlineMs = typeof params.cumulativeTimeoutMs === 'number'
+                ? Math.max(0, params.cumulativeTimeoutMs - elapsed)
+                : undefined;
+
+              if (typeof remainingDeadlineMs === 'number' && remainingDeadlineMs <= 100) {
+                const rescuedText = fallbackSinoVietnameseLine(chunk, params.glossary);
+                const timeoutTel = recordSplitEvent(createEmptyTelemetry(), {
+                  isFallback: true,
+                  failedKey: `raw-timeout-${retryDepth}`,
+                });
+                timeoutTel.executionDurationMs = Date.now() - callStartTime;
+                return {
+                  rawTranslation: separateChapterTitleAndBody(rescuedText.trim()),
+                  discoveredEntities: [],
+                  successKeyIndex: startKeyIndex,
+                  isPartial: true,
+                  telemetry: timeoutTel,
+                };
+              }
+
+              // Đối với lỗi CONTENT_BLOCKED (tất định do nội dung), TUYỆT ĐỐI không xoay vòng key
+              const staggeredKeyIndex = outcome.isContentBlocked
+                ? startKeyIndex
+                : (Array.isArray(apiKeys) && apiKeys.length > 0
+                    ? (startKeyIndex + i) % apiKeys.length
+                    : startKeyIndex);
+
+              try {
+                return await rawWithContentSplitDirect(
+                  {
+                    ...paramsWithWaitTracking,
+                    signal: splitScope.signal,
+                    concurrencyLimit: RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY,
+                    text: chunk,
+                    rawSourceText: rawChunkSlices[i],
+                    startKeyIndex: staggeredKeyIndex,
+                    isRetry: true,
+                    cumulativeTimeoutMs: remainingDeadlineMs,
+                    // Không truyền ngữ cảnh nhánh trước khi chia nhỏ để cô lập lỗi (như CONTENT_BLOCKED)
+                    continuity: undefined,
+                  },
+                  retryDepth + 1,
+                  true
+                );
+              } catch (branchErr: unknown) {
+                if (
+                  !firstFatalError &&
+                  isNonSplittableInfrastructureError(branchErr) &&
+                  (branchErr as { name?: string })?.name !== 'AbortError'
+                ) {
+                  firstFatalError = branchErr;
+                }
+                splitScope.abort(branchErr);
+                throw branchErr;
+              }
             }
-
-            const elapsed = getActiveElapsedMs();
-            const remainingDeadlineMs = typeof params.cumulativeTimeoutMs === 'number'
-              ? Math.max(0, params.cumulativeTimeoutMs - elapsed)
-              : undefined;
-
-            if (typeof remainingDeadlineMs === 'number' && remainingDeadlineMs <= 100) {
-              const rescuedText = fallbackSinoVietnameseLine(chunk, params.glossary);
-              const timeoutTel = recordSplitEvent(createEmptyTelemetry(), {
-                isFallback: true,
-                failedKey: `raw-timeout-${retryDepth}`,
-              });
-              timeoutTel.executionDurationMs = Date.now() - callStartTime;
-              return {
-                rawTranslation: separateChapterTitleAndBody(rescuedText.trim()),
-                discoveredEntities: [],
-                successKeyIndex: startKeyIndex,
-                isPartial: true,
-                telemetry: timeoutTel,
-              };
-            }
-
-            // Đối với lỗi CONTENT_BLOCKED (tất định do nội dung), TUYỆT ĐỐI không xoay vòng key
-            const staggeredKeyIndex = outcome.isContentBlocked
-              ? startKeyIndex
-              : (Array.isArray(apiKeys) && apiKeys.length > 0
-                  ? (startKeyIndex + i) % apiKeys.length
-                  : startKeyIndex);
-
-            return await rawWithContentSplitDirect(
-              {
-                ...paramsWithWaitTracking,
-                text: chunk,
-                rawSourceText: rawChunkSlices[i],
-                startKeyIndex: staggeredKeyIndex,
-                isRetry: true,
-                cumulativeTimeoutMs: remainingDeadlineMs,
-                // Không truyền ngữ cảnh nhánh trước khi chia nhỏ để cô lập lỗi (như CONTENT_BLOCKED)
-                continuity: undefined,
-              },
-              retryDepth + 1,
-              true
-            );
-          }
-        );
+          );
+        } catch (splitErr) {
+          throw firstFatalError ?? splitErr;
+        } finally {
+          splitScope.dispose();
+        }
 
         const translatedChunks = results.map((r) => r.rawTranslation);
         const discoveredEntitiesAll = results.flatMap((r) => r.discoveredEntities || []);

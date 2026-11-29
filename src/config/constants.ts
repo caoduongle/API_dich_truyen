@@ -27,10 +27,16 @@ export const AI_SERVICE_CONFIG = {
 export const RATE_LIMIT_RECOVERY_CONFIG = {
   /** Ngưỡng tối đa tự động chờ hồi phục RPM cho 1 lần tạm nghỉ (120 giây) */
   MAX_AUTO_WAIT_COOLDOWN_MS: 120_000,
-  /** Số lần tự động chờ hồi phục RPM tối đa trên cùng một chương trước khi dừng */
-  MAX_COOLDOWN_WAITS_PER_CHAPTER: 2,
+  /** Số lần tự động chờ hồi phục RPM mặc định trên cùng một chương trước khi dừng */
+  MAX_COOLDOWN_WAITS_PER_CHAPTER: 12,
+  /** Tổng thời gian chờ hồi phục RPM tối đa cho một lượt gọi AI logic (5 phút) */
+  MAX_TOTAL_RPM_WAIT_MS_PER_CALL: 300_000,
   /** Khoảng đệm cộng thêm vào retryDelay do nhà cung cấp trả về để tránh chạm mép (1.5 giây) */
   RETRY_DELAY_SAFETY_BUFFER_MS: 1_500,
+  /** Khoảng giãn cách tối thiểu giữa các lượt tỉnh dậy sau cooldown RPM (tránh thundering herd) */
+  WAKEUP_STAGGER_MS: 250,
+  /** Ngân sách luồng mặc định khi chia nhỏ phân đoạn cứu nguy (tuần tự tránh nổ 2 -> 4 -> 8) */
+  DEFAULT_RESCUE_SPLIT_CONCURRENCY: 1,
 } as const;
 
 // --- GIỚI HẠN XỬ LÝ TỪ ĐIỂN (GLOSSARY LIMITS) ---

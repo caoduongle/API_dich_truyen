@@ -28,7 +28,10 @@ import {
 } from './types';
 import {
   classifyTranslationOutcome,
+  createLinkedAbortScope,
+  isNonSplittableInfrastructureError,
 } from './translationValidation';
+import { RATE_LIMIT_RECOVERY_CONFIG } from '../../config/constants';
 import {
   normalizeTranslatedPunctuation,
   realignParagraphStructure,
@@ -272,6 +275,11 @@ export async function polishWithContentSplitDirect(
       let preSplitTelemetry = createEmptyTelemetry();
 
       for (let i = 0; i < bilingualChunks.length; i++) {
+        if (params.signal?.aborted) {
+          const abortErr = new Error('Quá trình chuốt văn đã bị hủy bởi người dùng.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
         const chunk = bilingualChunks[i];
         const staggeredKey = Array.isArray(apiKeys) && apiKeys.length > 0
           ? (currentKeyIdx + i) % apiKeys.length
@@ -289,6 +297,7 @@ export async function polishWithContentSplitDirect(
         const res = await polishWithContentSplitDirect(
           {
             ...paramsWithWaitTracking,
+            concurrencyLimit: RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY,
             sourceText: chunk.sourceText,
             rawTranslation: chunk.rawText,
             startKeyIndex: staggeredKey,
@@ -333,7 +342,7 @@ export async function polishWithContentSplitDirect(
     };
   } catch (error: any) {
     const outcome = classifyTranslationOutcome(error);
-    if (!outcome.canSplitRetry) {
+    if (!outcome.canSplitRetry || params.signal?.aborted || isNonSplittableInfrastructureError(error)) {
       throw error;
     }
 
@@ -383,77 +392,100 @@ export async function polishWithContentSplitDirect(
       tier: 'split',
     });
 
-    const results = await mapWithConcurrencyLimit(
-      chunks,
-      params.concurrencyLimit || 2,
-      async (chunk, index) => {
-        if (params.signal?.aborted) {
-          const abortErr = new Error('Quá trình chuốt văn đã bị hủy bởi người dùng.');
-          abortErr.name = 'AbortError';
-          throw abortErr;
-        }
+    const splitScope = createLinkedAbortScope(params.signal);
+    const splitConcurrency =
+      depth === 0
+        ? (params.concurrencyLimit ?? RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY)
+        : RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY;
+    let firstFatalError: unknown = null;
 
-        const elapsed = getActiveElapsedMs();
-        const remainingDeadlineMs = typeof params.cumulativeTimeoutMs === 'number'
-          ? Math.max(0, params.cumulativeTimeoutMs - elapsed)
-          : undefined;
+    let results: DirectPolishTranslationResult[];
+    try {
+      results = await mapWithConcurrencyLimit(
+        chunks,
+        splitConcurrency,
+        async (chunk, index) => {
+          if (splitScope.signal.aborted) {
+            const abortErr = new Error('Quá trình chuốt văn đã bị hủy bởi người dùng.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
 
-        const staggeredKeyIndex = outcome.isContentBlocked
-          ? startKeyIndex
-          : (Array.isArray(apiKeys) && apiKeys.length > 0
-              ? (startKeyIndex + index) % apiKeys.length
-              : startKeyIndex);
+          const elapsed = getActiveElapsedMs();
+          const remainingDeadlineMs = typeof params.cumulativeTimeoutMs === 'number'
+            ? Math.max(0, params.cumulativeTimeoutMs - elapsed)
+            : undefined;
 
-        if (typeof remainingDeadlineMs === 'number' && remainingDeadlineMs <= 100) {
-          const timeoutTel = recordSplitEvent(createEmptyTelemetry(), {
-            isFallback: true,
-            failedKey: `polish-timeout-${depth}`,
-          });
-          timeoutTel.executionDurationMs = Date.now() - callStartTime;
-          return {
-            polishedTranslation: chunk.rawText,
-            discoveredEntities: [],
-            successKeyIndex: staggeredKeyIndex,
-            isPartial: true,
-            telemetry: timeoutTel,
-          };
-        }
+          const staggeredKeyIndex = outcome.isContentBlocked
+            ? startKeyIndex
+            : (Array.isArray(apiKeys) && apiKeys.length > 0
+                ? (startKeyIndex + index) % apiKeys.length
+                : startKeyIndex);
 
-        try {
-          return await polishWithContentSplitDirect(
-            {
-              ...paramsWithWaitTracking,
-              sourceText: chunk.sourceText,
-              rawTranslation: chunk.rawText,
-              startKeyIndex: staggeredKeyIndex,
-              isRetry: true,
-              cumulativeTimeoutMs: remainingDeadlineMs,
-              // Không truyền ngữ cảnh nhánh trước khi chia nhỏ phục hồi lỗi để cô lập nhánh sạch
-              continuity: undefined,
-            },
-            depth + 1,
-            true
-          );
-        } catch (partErr: any) {
-          const partOutcome = classifyTranslationOutcome(partErr);
-          if (partOutcome.canSplitRetry || partOutcome.isContentBlocked) {
-            const errFallbackTel = recordSplitEvent(createEmptyTelemetry(), {
+          if (typeof remainingDeadlineMs === 'number' && remainingDeadlineMs <= 100) {
+            const timeoutTel = recordSplitEvent(createEmptyTelemetry(), {
               isFallback: true,
-              failedKey: `polish-chunk-err-${depth}`,
+              failedKey: `polish-timeout-${depth}`,
             });
-            errFallbackTel.executionDurationMs = Date.now() - callStartTime;
+            timeoutTel.executionDurationMs = Date.now() - callStartTime;
             return {
               polishedTranslation: chunk.rawText,
               discoveredEntities: [],
               successKeyIndex: staggeredKeyIndex,
               isPartial: true,
-              telemetry: errFallbackTel,
+              telemetry: timeoutTel,
             };
           }
-          throw partErr;
+
+          try {
+            return await polishWithContentSplitDirect(
+              {
+                ...paramsWithWaitTracking,
+                signal: splitScope.signal,
+                concurrencyLimit: RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY,
+                sourceText: chunk.sourceText,
+                rawTranslation: chunk.rawText,
+                startKeyIndex: staggeredKeyIndex,
+                isRetry: true,
+                cumulativeTimeoutMs: remainingDeadlineMs,
+                // Không truyền ngữ cảnh nhánh trước khi chia nhỏ phục hồi lỗi để cô lập nhánh sạch
+                continuity: undefined,
+              },
+              depth + 1,
+              true
+            );
+          } catch (partErr: any) {
+            if (splitScope.signal.aborted || isNonSplittableInfrastructureError(partErr)) {
+              if (!firstFatalError && (partErr as { name?: string })?.name !== 'AbortError') {
+                firstFatalError = partErr;
+              }
+              splitScope.abort(partErr);
+              throw partErr;
+            }
+            const partOutcome = classifyTranslationOutcome(partErr);
+            if (partOutcome.canSplitRetry || partOutcome.isContentBlocked) {
+              const errFallbackTel = recordSplitEvent(createEmptyTelemetry(), {
+                isFallback: true,
+                failedKey: `polish-chunk-err-${depth}`,
+              });
+              errFallbackTel.executionDurationMs = Date.now() - callStartTime;
+              return {
+                polishedTranslation: chunk.rawText,
+                discoveredEntities: [],
+                successKeyIndex: staggeredKeyIndex,
+                isPartial: true,
+                telemetry: errFallbackTel,
+              };
+            }
+            throw partErr;
+          }
         }
-      }
-    );
+      );
+    } catch (splitErr) {
+      throw firstFatalError ?? splitErr;
+    } finally {
+      splitScope.dispose();
+    }
 
     const hasPartial = results.some((r) => r.isPartial);
     const combinedPolished = results.map((r) => r.polishedTranslation.trim()).filter(Boolean).join('\n\n').trim();

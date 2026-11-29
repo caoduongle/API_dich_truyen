@@ -353,4 +353,72 @@ describe('useTranslationProcess Key Rotation & Quota Fast-Break Tests', () => {
     expect(logs.some((l) => l.includes('Có 1 chương lỗi'))).toBe(true);
     expect(logs.some((l) => l.includes('2 thuật ngữ'))).toBe(true);
   });
+
+  it('Feature 175: distinguishes prolonged RATE_LIMIT_RPM pause from daily QUOTA_EXHAUSTED_RPD and aborts parallel batch siblings immediately', async () => {
+    const siblingAbortObserved: string[] = [];
+    const execSpy = vi.spyOn(chapterService, 'executeSingleChapterTranslation');
+    execSpy.mockImplementation(async ({ chapterMeta, signal }) => {
+      if (chapterMeta.id === 'chap-1') {
+        throw Object.assign(
+          new Error('Toàn bộ API Key đang tạm nghỉ do chạm hạn mức 429 RPM (chờ hồi phục sau ~12s).'),
+          { code: 'ALL_KEYS_EXHAUSTED', category: 'RATE_LIMIT_RPM', isOverload: true }
+        );
+      }
+      await new Promise((_, reject) => {
+        if (signal.aborted) {
+          siblingAbortObserved.push(chapterMeta.id);
+          const e = new Error('Aborted');
+          e.name = 'AbortError';
+          reject(e);
+          return;
+        }
+        signal.addEventListener('abort', () => {
+          siblingAbortObserved.push(chapterMeta.id);
+          const e = new Error('Aborted');
+          e.name = 'AbortError';
+          reject(e);
+        });
+      });
+      throw new Error('Should not reach');
+    });
+
+    const props = createProps({ concurrency: 2, skipFailedChapters: true });
+    const hook = useTranslationProcess(props);
+    await hook.runTranslationLoop(mockProject.chapters, 0);
+
+    expect(siblingAbortObserved).toContain('chap-2');
+    expect(logs.some((l) => l.includes('TẠM DỪNG DO NGHẼN TỐC ĐỘ (429 RPM)'))).toBe(true);
+    expect(logs.some((l) => l.includes('CẠN KIỆT HẠN MỨC QUOTA'))).toBe(false);
+    expect(logs.some((l) => l.includes('XUẤT SAO LƯU DỰ ÁN'))).toBe(false);
+
+    // Verify daily QUOTA_EXHAUSTED_RPD still shows quota exhausted banner and triggers backup export
+    resetHarness();
+    execSpy.mockRejectedValue(
+      Object.assign(new Error('Toàn bộ API Key đã hết hạn mức (429 RESOURCE_EXHAUSTED).'), {
+        code: 'ALL_KEYS_EXHAUSTED',
+        category: 'QUOTA_EXHAUSTED_RPD',
+        isOverload: true,
+      })
+    );
+    const rpdHook = useTranslationProcess(createProps({ concurrency: 1 }));
+    await rpdHook.runTranslationLoop(mockProject.chapters, 0);
+
+    expect(logs.some((l) => l.includes('CẠN KIỆT HẠN MỨC QUOTA'))).toBe(true);
+    expect(logs.some((l) => l.includes('XUẤT SAO LƯU DỰ ÁN'))).toBe(true);
+
+    // Verify uncategorized transient RPM message is treated as RPM pause rather than daily quota exhaustion
+    resetHarness();
+    execSpy.mockRejectedValue(
+      Object.assign(new Error('Toàn bộ API Key đang tạm nghỉ do chạm hạn mức 429 RPM (chờ hồi phục sau ~15s).'), {
+        code: 'ALL_KEYS_EXHAUSTED',
+        isOverload: true,
+      })
+    );
+    const legacyRpmHook = useTranslationProcess(createProps({ concurrency: 1 }));
+    await legacyRpmHook.runTranslationLoop(mockProject.chapters, 0);
+
+    expect(logs.some((l) => l.includes('TẠM DỪNG DO NGHẼN TỐC ĐỘ (429 RPM)'))).toBe(true);
+    expect(logs.some((l) => l.includes('CẠN KIỆT HẠN MỨC QUOTA'))).toBe(false);
+    expect(logs.some((l) => l.includes('XUẤT SAO LƯU DỰ ÁN'))).toBe(false);
+  });
 });

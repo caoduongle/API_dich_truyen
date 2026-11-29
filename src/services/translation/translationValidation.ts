@@ -1183,6 +1183,47 @@ export function isSafetyOrEmptyErrorDirect(err: any): boolean {
  * Kiểm tra xem lỗi có thuộc nhóm sự cố hạ tầng, xác thực, hạn mức hoặc hủy của người dùng hay không
  * (nhóm lỗi bắt buộc ném thẳng lên trên, tuyệt đối không nuốt vào nhánh chia nhỏ hay sino-fallback).
  */
+export interface LinkedAbortScope {
+  controller: AbortController;
+  signal: AbortSignal;
+  abort: (reason?: unknown) => void;
+  dispose: () => void;
+}
+
+/**
+ * Tạo phạm vi hủy cục bộ liên kết hai chiều với AbortSignal cha để hủy tức thì mọi nhánh anh em cùng chương.
+ */
+export function createLinkedAbortScope(parentSignal?: AbortSignal): LinkedAbortScope {
+  const controller = new AbortController();
+  let onParentAbort: (() => void) | undefined;
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      onParentAbort = () => {
+        controller.abort(parentSignal.reason);
+      };
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  return {
+    controller,
+    signal: controller.signal,
+    abort: (reason?: unknown) => {
+      if (!controller.signal.aborted) {
+        controller.abort(reason);
+      }
+    },
+    dispose: () => {
+      if (parentSignal && onParentAbort) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    },
+  };
+}
+
 export function isNonSplittableInfrastructureError(err: unknown): boolean {
   if (!err) return false;
   const errObj = err as { name?: string; code?: string; category?: string; message?: string };

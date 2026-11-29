@@ -360,6 +360,7 @@ export function useTranslationProcess({
         }
       } else {
         // ═══ CHẾ ĐỘ SONG SONG (concurrency>1): Promise.allSettled ═══
+        let batchAbortTriggered = false;
         const settled = await Promise.allSettled(
           batch.map((chap, batchIdx) => {
             const logPrefix = `[${chap.title}]`;
@@ -368,7 +369,24 @@ export function useTranslationProcess({
 
             addLog(`${logPrefix} Xử lý [${i + batchIdx + 1}/${queue.length}]: ${chap.title} | Key xoay vòng: #${keyIdx + 1}`, 'info');
 
-            return translateSingleChapter(chap, glossarySnapshot, ctrl.signal, logPrefix, keyIdx, projState);
+            return translateSingleChapter(chap, glossarySnapshot, ctrl.signal, logPrefix, keyIdx, projState).catch((err) => {
+              const errMsg: string = err?.message || String(err || '');
+              const isExhausted =
+                err?.code === 'ALL_KEYS_EXHAUSTED' ||
+                errMsg.includes('ALL_KEYS_EXHAUSTED') ||
+                errMsg.includes('Toàn bộ API Key đã hết hạn mức') ||
+                errMsg.includes('Toàn bộ API Key đang tạm nghỉ') ||
+                errMsg.includes('Toàn bộ API Key đang giãn cách');
+              if (!batchAbortTriggered && (isExhausted || !paramsRef.current.skipFailedChapters)) {
+                batchAbortTriggered = true;
+                batchControllers.forEach((otherCtrl, otherId) => {
+                  if (otherId !== chap.id && !otherCtrl.signal.aborted) {
+                    otherCtrl.abort(err);
+                  }
+                });
+              }
+              throw err;
+            });
           })
         );
 
@@ -392,6 +410,8 @@ export function useTranslationProcess({
       let batchSuccessCount = 0;
       let batchOverloadCount = 0;
       let allKeysExhausted = false;
+      let hasDailyQuotaExhausted = false;
+      let hasTransientRpmExhausted = false;
       let hasAbort = false;
       let lastSuccessKeyIndex = currentApiKeyIndexRef.current;
 
@@ -451,6 +471,18 @@ export function useTranslationProcess({
 
           if (isAllKeysExhausted) {
             allKeysExhausted = true;
+            const errCategory = (err as { category?: string })?.category;
+            const isTransientRpmError =
+              !errMsg.includes('hết hạn mức') &&
+              (errCategory === 'RATE_LIMIT_RPM' ||
+                (!errCategory &&
+                  (errMsg.includes('tạm nghỉ do chạm hạn mức 429 RPM') ||
+                    errMsg.includes('giãn cách chủ động'))));
+            if (isTransientRpmError) {
+              hasTransientRpmExhausted = true;
+            } else {
+              hasDailyQuotaExhausted = true;
+            }
             batchFailedIds.push(chapterId);
             addLog(`Dừng tiến trình tại chương "${chapTitle}" do toàn bộ API Key không thể hồi phục trong khung chờ an toàn (${errMsg}).`, 'error');
             continue;
@@ -557,8 +589,15 @@ export function useTranslationProcess({
 
       // ── Dừng nếu all keys exhausted hoặc abort ──
       if (allKeysExhausted) {
-        addLog("⚠️ TẤT CẢ API KEY ĐÃ CẠN KIỆT HẠN MỨC QUOTA! Tiến trình dừng an toàn để tránh lỗi dây chuyền.", 'error');
-        triggerExportDownload();
+        if (hasDailyQuotaExhausted || !hasTransientRpmExhausted) {
+          addLog("⚠️ TẤT CẢ API KEY ĐÃ CẠN KIỆT HẠN MỨC QUOTA! Tiến trình dừng an toàn để tránh lỗi dây chuyền.", 'error');
+          triggerExportDownload();
+        } else {
+          addLog(
+            "⏸️ ĐÃ TẠM DỪNG DO NGHẼN TỐC ĐỘ (429 RPM) KÉO DÀI QUÁ NGƯỠNG CHỜ AN TOÀN. Tiến độ đã được lưu — bạn có thể bấm Tiếp tục sau vài chục giây.",
+            'warn'
+          );
+        }
         break;
       }
       if (hasAbort) {

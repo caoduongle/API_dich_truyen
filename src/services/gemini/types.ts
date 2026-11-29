@@ -49,6 +49,7 @@ export interface GeminiWaitStatusInfo {
   maxAttempts?: number;
   reason: string;
   nextKeyIndex?: number;
+  silent?: boolean;
 }
 
 export interface DirectGeminiRequestOptions {
@@ -66,6 +67,7 @@ export interface DirectGeminiRequestOptions {
   enableProactivePacing?: boolean;
   autoWaitForCooldown?: boolean;
   maxCooldownWaits?: number;
+  maxTotalRpmWaitMs?: number;
   maxOverloadRetries?: number;
   onWaitStatus?: (info: GeminiWaitStatusInfo) => void;
 }

@@ -14,7 +14,15 @@ import type { OpenAICompatibleConfig, OpenAIResponseFormatTier } from '../../typ
 import type { ModelInfoItem } from '../../types/quota';
 import { getStoredAIProviderConfig, loadOpenAIApiKeys } from '../../utils/aiProviderStorage';
 import { extractRetryDelayMs } from '../gemini/geminiErrorClassifier';
-import { buildAllKeysUnavailableError, findNextKey, initKeySchedule, inspectKeyPoolCooldown, isKeyAvailable, waitWithAbort } from '../gemini/geminiKeyScheduler';
+import {
+  acquireRpmWakeupSlot,
+  buildAllKeysUnavailableError,
+  findNextKey,
+  initKeySchedule,
+  inspectKeyPoolCooldown,
+  isKeyAvailable,
+  waitWithAbort,
+} from '../gemini/geminiKeyScheduler';
 import { DirectGeminiRequestOptions, DirectGeminiResponse, GeminiRequestError } from '../gemini/types';
 import { localQuotaTracker, type KeyHealthOptions } from '../localQuotaTracker';
 import {
@@ -422,9 +430,11 @@ export async function callOpenAICompatible(
 
   const autoWait = Boolean(options.autoWaitForCooldown);
   const maxCooldownWaits = options.maxCooldownWaits ?? RATE_LIMIT_RECOVERY_CONFIG.MAX_COOLDOWN_WAITS_PER_CHAPTER;
+  const maxTotalRpmWaitMs = options.maxTotalRpmWaitMs ?? RATE_LIMIT_RECOVERY_CONFIG.MAX_TOTAL_RPM_WAIT_MS_PER_CALL;
   const maxOverloadRetries = options.maxOverloadRetries ?? AI_SERVICE_CONFIG.MAX_OVERLOAD_RETRIES;
 
   let passiveCooldownWaits = 0;
+  let totalRpmWaitMs = 0;
   let overloadRetries = 0;
 
   // Nhánh chạy cục bộ không cần khóa API (keyless local Ollama / LM Studio)
@@ -481,19 +491,32 @@ export async function callOpenAICompatible(
           continue;
         }
         if (autoWait && pool.hasRecoverableCooldown && pool.minCooldownRemainingMs > 0) {
-          if (passiveCooldownWaits >= maxCooldownWaits) {
+          const waitMs = pool.minCooldownRemainingMs;
+          if (passiveCooldownWaits >= maxCooldownWaits || totalRpmWaitMs + waitMs > maxTotalRpmWaitMs) {
             throw err;
           }
           passiveCooldownWaits++;
           options.onWaitStatus?.({
             kind: 'rate_limit_cooldown',
-            waitMs: pool.minCooldownRemainingMs,
+            waitMs,
             attempt: passiveCooldownWaits,
             maxAttempts: maxCooldownWaits,
             reason: err.message,
             nextKeyIndex: pool.nextRecoveringKeyIndex >= 0 ? pool.nextRecoveringKeyIndex : undefined,
           });
-          await waitWithAbort(pool.minCooldownRemainingMs, options.signal);
+          await waitWithAbort(waitMs, options.signal);
+          const staggerMs = await acquireRpmWakeupSlot(options.signal);
+          totalRpmWaitMs += waitMs + staggerMs;
+          if (staggerMs > 0) {
+            options.onWaitStatus?.({
+              kind: 'proactive_pacing',
+              waitMs: staggerMs,
+              attempt: passiveCooldownWaits,
+              reason: err.message,
+              nextKeyIndex: pool.nextRecoveringKeyIndex >= 0 ? pool.nextRecoveringKeyIndex : undefined,
+              silent: true,
+            });
+          }
           continue;
         }
       }
