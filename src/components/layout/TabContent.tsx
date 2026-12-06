@@ -73,6 +73,7 @@ export function TabContent({
     handleAddToPendingGlossary,
     handleConfirmPendingItem,
     handleDiscardPendingItem,
+    handleDiscardPendingItems,
     handleDeleteChapterHistory,
     handleResetChapters,
   } = useProjectContext();
@@ -181,6 +182,7 @@ export function TabContent({
                     onAddToPending={handleAddToPendingGlossary}
                     onConfirmPending={handleConfirmPendingItem}
                     onDiscardPending={handleDiscardPendingItem}
+                    onDiscardPendingItems={handleDiscardPendingItems}
                     activeProject={activeProject}
                     onUpdateProject={handleUpdateProject}
                   />

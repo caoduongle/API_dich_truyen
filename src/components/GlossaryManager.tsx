@@ -36,6 +36,7 @@ interface GlossaryManagerProps {
   onAddToPending?: (item: PendingGlossaryItem) => void;
   onConfirmPending?: (pendingId: string, override?: Partial<GlossaryItem>) => void;
   onDiscardPending?: (pendingId: string) => void;
+  onDiscardPendingItems?: (pendingIds: string[]) => void;
   activeProject?: StoryProject;
   onUpdateProject?: (updated: StoryProject) => void;
 }
@@ -54,6 +55,7 @@ function GlossaryManager({
   onMergeGlossaryItems,
   onConfirmPending,
   onDiscardPending,
+  onDiscardPendingItems,
   activeProject,
   onUpdateProject,
 }: GlossaryManagerProps) {
@@ -85,7 +87,6 @@ function GlossaryManager({
     editingId,
     mdInputRef,
     reviewQueue,
-    setReviewQueue,
     showDuplicatePanel,
     setShowDuplicatePanel,
     duplicateGroups,
@@ -111,6 +112,7 @@ function GlossaryManager({
     resetImportPreview,
     handleAcceptReviewItem,
     handleDiscardReviewItem,
+    handleDiscardAllReviewItems,
     handleUpdateReviewItem,
     exportGlossary,
     exportGlossaryToMd,
@@ -152,6 +154,7 @@ function GlossaryManager({
     onMergeGlossaryItems,
     onConfirmPending,
     onDiscardPending,
+    onDiscardPendingItems,
     activeProject,
     onUpdateProject,
   });
@@ -253,9 +256,9 @@ function GlossaryManager({
 
       <ReviewQueuePanel
         reviewQueue={reviewQueue}
-        setReviewQueue={setReviewQueue}
         handleAcceptReviewItem={handleAcceptReviewItem}
         handleDiscardReviewItem={handleDiscardReviewItem}
+        handleDiscardAllReviewItems={handleDiscardAllReviewItems}
         handleUpdateReviewItem={handleUpdateReviewItem}
       />
 

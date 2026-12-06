@@ -17,6 +17,8 @@ import {
 } from '../services/glossaryIO';
 import { useGlossaryDuplicates } from './useGlossaryDuplicates';
 import { useGlossaryContextSearch } from './useGlossaryContextSearch';
+import { formatPendingReason } from '../lib/pendingGlossaryReason';
+import { isHanEquivalent } from '../lib/sinoNormalize';
 
 export interface UseGlossaryStateProps {
   projectId: string;
@@ -33,6 +35,7 @@ export interface UseGlossaryStateProps {
   onAddToPending?: (item: PendingGlossaryItem) => void;
   onConfirmPending?: (pendingId: string, override?: Partial<GlossaryItem>) => void;
   onDiscardPending?: (pendingId: string) => void;
+  onDiscardPendingItems?: (pendingIds: string[]) => void;
   activeProject?: StoryProject;
   onUpdateProject?: (updated: StoryProject) => void;
 }
@@ -51,6 +54,7 @@ export function useGlossaryState({
   onMergeGlossaryItems,
   onConfirmPending,
   onDiscardPending,
+  onDiscardPendingItems,
   activeProject,
   onUpdateProject,
 }: UseGlossaryStateProps) {
@@ -161,34 +165,83 @@ export function useGlossaryState({
   const mdInputRef = useRef<HTMLInputElement>(null);
 
   const [reviewQueue, setReviewQueue] = useState<Array<GlossaryItem & { reason: string }>>([]);
+  const prevProjectIdRef = useRef(projectId);
+  const syncedPendingIdsRef = useRef<Set<string>>(new Set());
+  const dirtyIdsRef = useRef<Set<string>>(new Set());
 
-  // Load pending glossary items that need review into the reviewQueue state
+  // Reset trạng thái rà soát khi chuyển sang dự án khác
   useEffect(() => {
-    if (pendingGlossary && pendingGlossary.length > 0) {
-      const needsReviewItems = pendingGlossary
-        .filter(item => item.needsReview === true)
-        .map(item => ({
-          id: item.id,
-          chinese: item.chinese,
-          pinyin: item.pinyin,
-          vietnamese: item.vietnamese,
-          type: item.type,
-          note: item.note,
-          reason: item.reason || 'AI trích xuất nghi ngờ hallucinate',
-          needsReview: true,
-          createdAt: item.importedAt
-        }));
+    if (prevProjectIdRef.current === projectId) return;
+    prevProjectIdRef.current = projectId;
+    syncedPendingIdsRef.current.clear();
+    dirtyIdsRef.current.clear();
+    setReviewQueue([]);
+  }, [projectId]);
 
-      setReviewQueue(prev => {
-        const existingIds = new Set(prev.map(p => p.id));
-        const newItems = needsReviewItems.filter(item => !existingIds.has(item.id));
-        if (newItems.length > 0) {
-          return [...prev, ...newItems];
-        }
-        return prev;
-      });
+  // Đồng bộ reviewQueue với toàn bộ pendingGlossary (cả mục trùng lặp và mục nghi AI nhận diện sai)
+  useEffect(() => {
+    const uniquePending: PendingGlossaryItem[] = [];
+    const pendingMap = new Map<string, PendingGlossaryItem>();
+    for (const item of pendingGlossary || []) {
+      if (!item?.id || pendingMap.has(item.id)) continue;
+      pendingMap.set(item.id, item);
+      uniquePending.push(item);
     }
-  }, [pendingGlossary]);
+
+    const buildEntry = (item: PendingGlossaryItem): GlossaryItem & { reason: string } => ({
+      id: item.id,
+      chinese: item.chinese ?? '',
+      pinyin: item.pinyin ?? '',
+      vietnamese: item.vietnamese ?? '',
+      type: item.type || 'other',
+      note: item.note ?? '',
+      reason: formatPendingReason(item),
+      needsReview: item.needsReview === true,
+      sourceChapterId: item.sourceChapterId,
+      createdAt: item.importedAt,
+      ...(item.isPinned !== undefined ? { isPinned: item.isPinned } : {}),
+      ...(item.characterProfile !== undefined ? { characterProfile: item.characterProfile } : {}),
+    });
+
+    const previousSyncedIds = syncedPendingIdsRef.current;
+    for (const oldId of previousSyncedIds) {
+      if (!pendingMap.has(oldId)) {
+        dirtyIdsRef.current.delete(oldId);
+      }
+    }
+    syncedPendingIdsRef.current = new Set(pendingMap.keys());
+
+    setReviewQueue((prev) => {
+      if (prev.length === 0 && uniquePending.length === 0) return prev;
+
+      const next: Array<GlossaryItem & { reason: string }> = [];
+      const seenInNext = new Set<string>();
+
+      for (const existing of prev) {
+        const latestPending = pendingMap.get(existing.id);
+        if (latestPending) {
+          if (dirtyIdsRef.current.has(existing.id)) {
+            next.push(existing);
+          } else {
+            next.push(buildEntry(latestPending));
+          }
+          seenInNext.add(existing.id);
+        } else if (!previousSyncedIds.has(existing.id)) {
+          next.push(existing);
+          seenInNext.add(existing.id);
+        }
+      }
+
+      for (const item of uniquePending) {
+        if (!seenInNext.has(item.id)) {
+          next.push(buildEntry(item));
+          seenInNext.add(item.id);
+        }
+      }
+
+      return next;
+    });
+  }, [pendingGlossary, projectId]);
 
   const handleSelectItem = useCallback((item: GlossaryItem) => {
     setSelectedItem(item);
@@ -515,8 +568,21 @@ export function useGlossaryState({
   const handleAcceptReviewItem = useCallback((reviewId: string) => {
     const item = reviewQueue.find(r => r.id === reviewId);
     if (!item) return;
-    if (!item.chinese.trim() || !item.vietnamese.trim()) {
+    const trimmedChinese = (item.chinese || '').trim();
+    const trimmedVietnamese = (item.vietnamese || '').trim();
+    const trimmedPinyin = (item.pinyin || '').trim();
+    const trimmedNote = (item.note || '').trim();
+    if (!trimmedChinese || !trimmedVietnamese) {
       showToast({ message: "Vui lòng không để trống từ gốc hoặc nghĩa tiếng Việt.", type: 'warning' });
+      return;
+    }
+
+    const hasHanDuplicate = glossary.some(g => isHanEquivalent(g.chinese, trimmedChinese));
+    if (hasHanDuplicate) {
+      showToast({
+        message: `Từ «${trimmedChinese}» đã có trong từ điển chính. Hãy sửa chữ Trung hoặc bấm Loại bỏ.`,
+        type: 'warning',
+      });
       return;
     }
 
@@ -524,26 +590,30 @@ export function useGlossaryState({
     if (isFromPending) {
       if (onConfirmPending) {
         onConfirmPending(reviewId, {
-          chinese: item.chinese.trim(),
-          pinyin: item.pinyin.trim() || item.vietnamese.trim(),
-          vietnamese: item.vietnamese.trim(),
+          chinese: trimmedChinese,
+          pinyin: trimmedPinyin || trimmedVietnamese,
+          vietnamese: trimmedVietnamese,
           type: item.type,
-          note: item.note.trim()
+          note: trimmedNote
         });
       }
     } else {
       onAddGlossaryItem({
-        chinese: item.chinese.trim(),
-        pinyin: item.pinyin.trim() || item.vietnamese.trim(),
-        vietnamese: item.vietnamese.trim(),
+        chinese: trimmedChinese,
+        pinyin: trimmedPinyin || trimmedVietnamese,
+        vietnamese: trimmedVietnamese,
         type: item.type,
-        note: item.note.trim(),
+        note: trimmedNote,
         origin: 'guideline',
+        ...(item.isPinned !== undefined ? { isPinned: item.isPinned } : {}),
+        ...(item.characterProfile !== undefined ? { characterProfile: item.characterProfile } : {}),
+        ...(item.sourceChapterId !== undefined ? { sourceChapterId: item.sourceChapterId } : {}),
         createdAt: item.createdAt || new Date().toISOString()
       });
     }
+    dirtyIdsRef.current.delete(reviewId);
     setReviewQueue(prev => prev.filter(r => r.id !== reviewId));
-  }, [reviewQueue, onAddGlossaryItem, pendingGlossary, onConfirmPending, showToast]);
+  }, [reviewQueue, glossary, onAddGlossaryItem, pendingGlossary, onConfirmPending, showToast]);
 
   const handleDiscardReviewItem = useCallback((reviewId: string) => {
     const isFromPending = pendingGlossary.some(p => p.id === reviewId);
@@ -552,10 +622,28 @@ export function useGlossaryState({
         onDiscardPending(reviewId);
       }
     }
+    dirtyIdsRef.current.delete(reviewId);
     setReviewQueue(prev => prev.filter(r => r.id !== reviewId));
   }, [pendingGlossary, onDiscardPending]);
 
+  const handleDiscardAllReviewItems = useCallback(() => {
+    const pendingIdSet = new Set(pendingGlossary.map(p => p.id));
+    const pendingIdsToDiscard = Array.from(
+      new Set(reviewQueue.filter(item => pendingIdSet.has(item.id)).map(item => item.id))
+    );
+    if (pendingIdsToDiscard.length > 0) {
+      if (onDiscardPendingItems) {
+        onDiscardPendingItems(pendingIdsToDiscard);
+      } else if (onDiscardPending) {
+        pendingIdsToDiscard.forEach(id => onDiscardPending(id));
+      }
+    }
+    dirtyIdsRef.current.clear();
+    setReviewQueue([]);
+  }, [reviewQueue, pendingGlossary, onDiscardPendingItems, onDiscardPending]);
+
   const handleUpdateReviewItem = useCallback((reviewId: string, updatedFields: Partial<GlossaryItem>) => {
+    dirtyIdsRef.current.add(reviewId);
     setReviewQueue(prev => prev.map(r => {
       if (r.id === reviewId) {
         return { ...r, ...updatedFields };
@@ -883,6 +971,7 @@ export function useGlossaryState({
     resetImportPreview,
     handleAcceptReviewItem,
     handleDiscardReviewItem,
+    handleDiscardAllReviewItems,
     handleUpdateReviewItem,
     exportGlossary,
     exportGlossaryToMd,

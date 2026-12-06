@@ -469,6 +469,45 @@ export function useProjects() {
     }, [activeProjectId, setProjects]);
 
     const handleConfirmPendingItem = useCallback((pendingId: string, override?: Partial<GlossaryItem>) => {
+        if (!activeProjectId) return;
+        const currentProj = projectsRef.current.find(p => p.id === activeProjectId);
+        const pendingFromRef = currentProj
+            ? (currentProj.pendingGlossary || []).find(p => p.id === pendingId)
+            : undefined;
+        if (!currentProj || !pendingFromRef) return;
+
+        const candidateChineseFromRef = (override?.chinese ?? pendingFromRef.chinese ?? '').trim();
+        if (!candidateChineseFromRef || currentProj.glossary.some(g => isHanEquivalent(g.chinese, candidateChineseFromRef))) {
+            return;
+        }
+
+        const confirmedId = 'glo_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6);
+        const createdAt = new Date().toISOString();
+        const buildConfirmed = (pendingItem: PendingGlossaryItem): GlossaryItem => {
+            const candidateChinese = (override?.chinese ?? pendingItem.chinese ?? '').trim();
+            const isPinned = override?.isPinned ?? pendingItem.isPinned;
+            const characterProfile = override?.characterProfile ?? pendingItem.characterProfile;
+            const sourceChapterId = override?.sourceChapterId ?? pendingItem.sourceChapterId;
+            return {
+                id: confirmedId,
+                chinese: candidateChinese,
+                pinyin: override?.pinyin ?? pendingItem.pinyin ?? '',
+                vietnamese: override?.vietnamese ?? pendingItem.vietnamese ?? '',
+                type: override?.type ?? pendingItem.type ?? 'other',
+                note: override?.note ?? pendingItem.note ?? '',
+                ...(isPinned !== undefined ? { isPinned } : {}),
+                ...(characterProfile !== undefined ? { characterProfile } : {}),
+                ...(sourceChapterId !== undefined ? { sourceChapterId } : {}),
+                createdAt
+            };
+        };
+
+        const fallbackUpdated: StoryProject = {
+            ...currentProj,
+            glossary: [buildConfirmed(pendingFromRef), ...currentProj.glossary],
+            pendingGlossary: (currentProj.pendingGlossary || []).filter(p => p.id !== pendingId)
+        };
+
         let updatedToSave: StoryProject | null = null;
         setProjects(prev => {
             const idx = prev.findIndex(p => p.id === activeProjectId);
@@ -477,18 +516,15 @@ export function useProjects() {
 
             const pendingItem = (activeProj.pendingGlossary || []).find(p => p.id === pendingId);
             if (!pendingItem) return prev;
-            const confirmed: GlossaryItem = {
-                id: 'glo_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
-                chinese: override?.chinese ?? pendingItem.chinese,
-                pinyin: override?.pinyin ?? pendingItem.pinyin,
-                vietnamese: override?.vietnamese ?? pendingItem.vietnamese,
-                type: override?.type ?? pendingItem.type,
-                note: override?.note ?? pendingItem.note,
-                createdAt: new Date().toISOString()
-            };
+
+            const candidateChinese = (override?.chinese ?? pendingItem.chinese ?? '').trim();
+            if (!candidateChinese || activeProj.glossary.some(g => isHanEquivalent(g.chinese, candidateChinese))) {
+                return prev;
+            }
+
             const updated: StoryProject = {
                 ...activeProj,
-                glossary: [confirmed, ...activeProj.glossary],
+                glossary: [buildConfirmed(pendingItem), ...activeProj.glossary],
                 pendingGlossary: (activeProj.pendingGlossary || []).filter(p => p.id !== pendingId)
             };
             updatedToSave = updated;
@@ -498,9 +534,10 @@ export function useProjects() {
             projectsRef.current = next;
             return next;
         });
-        if (updatedToSave) {
-            enqueueProjectSave(updatedToSave);
+        if (!updatedToSave) {
+            projectsRef.current = projectsRef.current.map(p => p.id === activeProjectId ? fallbackUpdated : p);
         }
+        enqueueProjectSave(updatedToSave ?? fallbackUpdated);
     }, [activeProjectId, setProjects]);
 
     const handleDiscardPendingItem = useCallback((pendingId: string) => {
@@ -524,6 +561,45 @@ export function useProjects() {
         if (updatedToSave) {
             enqueueProjectSave(updatedToSave);
         }
+    }, [activeProjectId, setProjects]);
+
+    const handleDiscardPendingItems = useCallback((pendingIds: string[]) => {
+        if (!pendingIds || pendingIds.length === 0 || !activeProjectId) return;
+        const idSet = new Set(pendingIds);
+        const currentProj = projectsRef.current.find(p => p.id === activeProjectId);
+        const currentPendingFromRef = currentProj?.pendingGlossary || [];
+        const nextPendingFromRef = currentPendingFromRef.filter(p => !idSet.has(p.id));
+        if (!currentProj || nextPendingFromRef.length === currentPendingFromRef.length) {
+            return;
+        }
+        const fallbackUpdated: StoryProject = {
+            ...currentProj,
+            pendingGlossary: nextPendingFromRef
+        };
+        let updatedToSave: StoryProject | null = null;
+        setProjects(prev => {
+            const idx = prev.findIndex(p => p.id === activeProjectId);
+            if (idx === -1) return prev;
+            const activeProj = prev[idx];
+            const currentPending = activeProj.pendingGlossary || [];
+            const nextPending = currentPending.filter(p => !idSet.has(p.id));
+            if (nextPending.length === currentPending.length) return prev;
+
+            const updated: StoryProject = {
+                ...activeProj,
+                pendingGlossary: nextPending
+            };
+            updatedToSave = updated;
+
+            const next = [...prev];
+            next[idx] = updated;
+            projectsRef.current = next;
+            return next;
+        });
+        if (!updatedToSave) {
+            projectsRef.current = projectsRef.current.map(p => p.id === activeProjectId ? fallbackUpdated : p);
+        }
+        enqueueProjectSave(updatedToSave ?? fallbackUpdated);
     }, [activeProjectId, setProjects]);
 
     const handleResetChapters = useCallback(async (projectId: string, chapIds: string[]) => {
@@ -621,6 +697,7 @@ export function useProjects() {
         handleAddToPendingGlossary,
         handleConfirmPendingItem,
         handleDiscardPendingItem,
+        handleDiscardPendingItems,
         handleResetChapters,
         reloadProjects
     };

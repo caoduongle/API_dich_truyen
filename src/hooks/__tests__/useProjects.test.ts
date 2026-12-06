@@ -295,4 +295,152 @@ describe('useProjects - State management hook', () => {
             'exit_exclusive:proj_exclusive_chap',
         ]);
     });
+
+    it('handleDiscardPendingItems removes matching pending items with a single state update and single enqueueProjectSave (Feature 176)', () => {
+        const pending = [
+            { id: 'p1', chinese: '甲', pinyin: 'Giáp', vietnamese: 'Giáp', type: 'term', note: '', reason: 'Duplicate Chinese', importedAt: '2026-12-01T00:00:00.000Z', needsReview: false },
+            { id: 'p2', chinese: '乙', pinyin: 'Ất', vietnamese: 'Ất', type: 'term', note: '', reason: 'Duplicate Vietnamese', importedAt: '2026-12-01T00:00:00.000Z', needsReview: false },
+            { id: 'p3', chinese: '丙', pinyin: 'Bính', vietnamese: 'Bính', type: 'term', note: '', reason: 'Duplicate Both', importedAt: '2026-12-01T00:00:00.000Z', needsReview: false },
+        ];
+        mockState.projects = [
+            { id: 'proj_1', title: 'Test', glossary: [], chapters: [], pendingGlossary: pending, createdAt: '2026-12-01T00:00:00.000Z' },
+        ];
+        refCurrent = mockState.projects;
+
+        const saveSpy = vi.spyOn(projectStorageQueue, 'enqueueProjectSave').mockResolvedValue(undefined as any);
+        const hook = useProjects();
+
+        hook.handleDiscardPendingItems(['p1', 'p3']);
+
+        expect(mockSetProjectsState).toHaveBeenCalledTimes(1);
+        expect(saveSpy).toHaveBeenCalledTimes(1);
+        expect(mockState.projects[0].pendingGlossary.map((p: any) => p.id)).toEqual(['p2']);
+
+        saveSpy.mockRestore();
+    });
+
+    it('handleDiscardPendingItems is a no-op when ids array is empty or no ids match (Feature 176)', () => {
+        const pending = [
+            { id: 'p1', chinese: '甲', pinyin: 'Giáp', vietnamese: 'Giáp', type: 'term', note: '', reason: 'Duplicate Chinese', importedAt: '2026-12-01T00:00:00.000Z', needsReview: false },
+        ];
+        mockState.projects = [
+            { id: 'proj_1', title: 'Test', glossary: [], chapters: [], pendingGlossary: pending, createdAt: '2026-12-01T00:00:00.000Z' },
+        ];
+        refCurrent = mockState.projects;
+
+        const saveSpy = vi.spyOn(projectStorageQueue, 'enqueueProjectSave').mockResolvedValue(undefined as any);
+        const hook = useProjects();
+
+        hook.handleDiscardPendingItems([]);
+        hook.handleDiscardPendingItems(['non_existent_id']);
+
+        expect(mockSetProjectsState).not.toHaveBeenCalled();
+        expect(saveSpy).not.toHaveBeenCalled();
+        expect(mockState.projects[0].pendingGlossary).toHaveLength(1);
+
+        saveSpy.mockRestore();
+    });
+
+    it('handleConfirmPendingItem blocks Han-equivalent duplicate and preserves metadata on valid confirm (Feature 176)', () => {
+        const profile = { gender: 'male' as const, defaultSelfPronoun: 'tại hạ', relations: [] };
+        mockState.projects = [
+            {
+                id: 'proj_1',
+                title: 'Test',
+                glossary: [
+                    { id: 'glo_existing', chinese: '测试1', pinyin: 'test1', vietnamese: 'test1', type: 'term', note: '' },
+                ],
+                chapters: [],
+                pendingGlossary: [
+                    {
+                        id: 'p_dup',
+                        chinese: '测试1',
+                        pinyin: 'test1',
+                        vietnamese: 'nghĩa khác',
+                        type: 'term',
+                        note: '',
+                        reason: 'Duplicate Chinese',
+                        importedAt: '2026-12-01T00:00:00.000Z',
+                        needsReview: false,
+                    },
+                    {
+                        id: 'p_ok',
+                        chinese: '林风',
+                        pinyin: 'Lâm Phong',
+                        vietnamese: 'Lâm Phong',
+                        type: 'character',
+                        note: 'nhân vật chính',
+                        reason: 'AI trích xuất nghi ngờ hallucinate',
+                        importedAt: '2026-12-01T00:00:00.000Z',
+                        needsReview: true,
+                        isPinned: true,
+                        characterProfile: profile,
+                        sourceChapterId: 'chap_9',
+                    },
+                ],
+                createdAt: '2026-12-01T00:00:00.000Z',
+            },
+        ];
+        refCurrent = mockState.projects;
+
+        const saveSpy = vi.spyOn(projectStorageQueue, 'enqueueProjectSave').mockResolvedValue(undefined as any);
+        const hook = useProjects();
+
+        // Duplicate confirm -> no-op
+        hook.handleConfirmPendingItem('p_dup');
+        expect(saveSpy).not.toHaveBeenCalled();
+        expect(mockState.projects[0].glossary).toHaveLength(1);
+        expect(mockState.projects[0].pendingGlossary).toHaveLength(2);
+
+        // Valid confirm -> preserves isPinned, characterProfile, sourceChapterId and does not assign origin
+        hook.handleConfirmPendingItem('p_ok');
+        expect(saveSpy).toHaveBeenCalledTimes(1);
+        expect(mockState.projects[0].glossary).toHaveLength(2);
+        const confirmed = mockState.projects[0].glossary[0];
+        expect(confirmed.chinese).toBe('林风');
+        expect(confirmed.isPinned).toBe(true);
+        expect(confirmed.characterProfile).toEqual(profile);
+        expect(confirmed.sourceChapterId).toBe('chap_9');
+        expect(confirmed.origin).toBeUndefined();
+        expect(mockState.projects[0].pendingGlossary.map((p: any) => p.id)).toEqual(['p_dup']);
+
+        saveSpy.mockRestore();
+    });
+
+    it('still invokes enqueueProjectSave and updates projectsRef when setProjects updater is deferred (React 19 batching)', () => {
+        mockState.projects = [
+            {
+                id: 'proj_1',
+                title: 'Test',
+                glossary: [],
+                chapters: [],
+                pendingGlossary: [
+                    { id: 'p1', chinese: '甲', pinyin: 'Giáp', vietnamese: 'Giáp', type: 'term', note: '', reason: 'Duplicate Chinese', importedAt: '2026-12-01T00:00:00.000Z', needsReview: false },
+                    { id: 'p2', chinese: '乙', pinyin: 'Ất', vietnamese: 'Ất', type: 'term', note: '', reason: 'Duplicate Vietnamese', importedAt: '2026-12-01T00:00:00.000Z', needsReview: false },
+                ],
+                createdAt: '2026-12-01T00:00:00.000Z',
+            },
+        ];
+        refCurrent = mockState.projects;
+
+        const saveSpy = vi.spyOn(projectStorageQueue, 'enqueueProjectSave').mockResolvedValue(undefined as any);
+        const hook = useProjects();
+
+        // Simulate React 19 deferring the functional updater during handleConfirmPendingItem
+        mockSetProjectsState.mockImplementationOnce(() => {});
+        hook.handleConfirmPendingItem('p1');
+        expect(saveSpy).toHaveBeenCalledTimes(1);
+        expect(saveSpy.mock.calls[0][0].glossary.map((g: any) => g.chinese)).toEqual(['甲']);
+        expect(saveSpy.mock.calls[0][0].pendingGlossary.map((p: any) => p.id)).toEqual(['p2']);
+        expect(refCurrent[0].pendingGlossary.map((p: any) => p.id)).toEqual(['p2']);
+
+        // Simulate React 19 deferring the functional updater during handleDiscardPendingItems
+        mockSetProjectsState.mockImplementationOnce(() => {});
+        hook.handleDiscardPendingItems(['p2']);
+        expect(saveSpy).toHaveBeenCalledTimes(2);
+        expect(saveSpy.mock.calls[1][0].pendingGlossary).toEqual([]);
+        expect(refCurrent[0].pendingGlossary).toEqual([]);
+
+        saveSpy.mockRestore();
+    });
 });

@@ -6,6 +6,7 @@ import { GlossaryHealthBar } from '../glossary-manager/GlossaryHealthBar';
 import { GlossaryBulkActionBar } from '../glossary-manager/GlossaryBulkActionBar';
 import { ImportGuidelinesModal } from '../glossary-manager/ImportGuidelinesModal';
 import { GlossaryTable } from '../glossary-manager/GlossaryTable';
+import { ReviewQueuePanel } from '../glossary-manager/ReviewQueuePanel';
 import { GlossaryItem } from '../../types';
 
 const mockShowConfirm = vi.fn();
@@ -273,6 +274,57 @@ describe('GlossaryManager UI components (Feature 169)', () => {
 
     const confirmBtn = document.querySelector('#btn-confirm-import-glossary') as HTMLButtonElement;
     expect(confirmBtn.disabled).toBe(true);
+
+    view.unmount();
+  });
+
+  it('ReviewQueuePanel calls handleDiscardAllReviewItems only when discard-all confirmation is accepted', async () => {
+    const handleDiscardAllReviewItems = vi.fn();
+    const reviewQueue: Array<GlossaryItem & { reason: string }> = [
+      {
+        id: 'r1',
+        chinese: '萧炎',
+        pinyin: 'Tiêu Viêm',
+        vietnamese: 'Tiêu Viêm',
+        type: 'character',
+        note: '',
+        reason: 'Trùng chữ Trung với từ đã có',
+        needsReview: false,
+      },
+    ];
+
+    const view = mount(
+      <ReviewQueuePanel
+        reviewQueue={reviewQueue}
+        handleAcceptReviewItem={vi.fn()}
+        handleDiscardReviewItem={vi.fn()}
+        handleDiscardAllReviewItems={handleDiscardAllReviewItems}
+        handleUpdateReviewItem={vi.fn()}
+      />
+    );
+
+    const discardAllBtn = Array.from(view.container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Bỏ qua tất cả')
+    ) as HTMLButtonElement;
+    expect(discardAllBtn).toBeDefined();
+
+    // Cancel confirmation -> must NOT call handleDiscardAllReviewItems
+    mockShowConfirm.mockResolvedValueOnce(false);
+    await act(async () => {
+      discardAllBtn.click();
+      await Promise.resolve();
+    });
+    expect(mockShowConfirm).toHaveBeenCalledTimes(1);
+    expect(handleDiscardAllReviewItems).not.toHaveBeenCalled();
+
+    // Accept confirmation -> calls handleDiscardAllReviewItems once
+    mockShowConfirm.mockResolvedValueOnce(true);
+    await act(async () => {
+      discardAllBtn.click();
+      await Promise.resolve();
+    });
+    expect(mockShowConfirm).toHaveBeenCalledTimes(2);
+    expect(handleDiscardAllReviewItems).toHaveBeenCalledTimes(1);
 
     view.unmount();
   });

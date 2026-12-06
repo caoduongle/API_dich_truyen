@@ -9,9 +9,9 @@ import { Button } from '../ui/Button';
 
 export interface ReviewQueuePanelProps {
   reviewQueue: Array<GlossaryItem & { reason: string }>;
-  setReviewQueue: React.Dispatch<React.SetStateAction<Array<GlossaryItem & { reason: string }>>>;
   handleAcceptReviewItem: (id: string) => void;
   handleDiscardReviewItem: (id: string) => void;
+  handleDiscardAllReviewItems: () => void;
   handleUpdateReviewItem: (id: string, updatedFields: Partial<GlossaryItem>) => void;
 }
 
@@ -229,9 +229,9 @@ const ReviewQueueItem = React.memo(function ReviewQueueItem({
 
 export const ReviewQueuePanel = React.memo(function ReviewQueuePanel({
   reviewQueue,
-  setReviewQueue,
   handleAcceptReviewItem,
   handleDiscardReviewItem,
+  handleDiscardAllReviewItems,
   handleUpdateReviewItem,
 }: ReviewQueuePanelProps) {
   const fuzzyCacheRef = React.useRef<Map<string, FuzzyCandidate[]>>(new Map());
@@ -264,7 +264,7 @@ export const ReviewQueuePanel = React.memo(function ReviewQueuePanel({
               type: 'warning'
             });
             if (confirmed) {
-              setReviewQueue([]);
+              handleDiscardAllReviewItems();
             }
           }}
           className="text-text-muted hover:text-polish uppercase tracking-wider text-[10px]"

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { 
   BookOpenText, Settings, History, Folder, Cpu, ShieldCheck,
   ChevronLeft, ChevronRight, MoreHorizontal, ChevronDown
@@ -29,6 +29,63 @@ export function AppTabBar({
   const { t } = useTranslation();
   const [showMoreNavMenu, setShowMoreNavMenu] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const cancelPendingScrollRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cancelPendingScrollRef.current?.();
+      cancelPendingScrollRef.current = null;
+    };
+  }, []);
+
+  const uniquePendingCount = useMemo(() => {
+    const items = activeProject?.pendingGlossary || EMPTY_PENDING_GLOSSARY;
+    if (items.length === 0) return 0;
+    const ids = new Set<string>();
+    for (const item of items) {
+      if (item?.id) ids.add(item.id);
+    }
+    return ids.size;
+  }, [activeProject?.pendingGlossary]);
+
+  const handleGlossaryTabClick = () => {
+    const isSwitchingToGlossary = activeTab !== 'glossary';
+    onSwitchTab('glossary');
+    if (!isSwitchingToGlossary || uniquePendingCount === 0 || typeof document === 'undefined') {
+      return;
+    }
+
+    cancelPendingScrollRef.current?.();
+    cancelPendingScrollRef.current = null;
+
+    const tryScroll = (attemptsLeft: number) => {
+      const target = document.getElementById('review-queue-section');
+      if (target) {
+        target.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        cancelPendingScrollRef.current = null;
+        return;
+      }
+      if (attemptsLeft <= 0) {
+        cancelPendingScrollRef.current = null;
+        return;
+      }
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        const rafId = window.requestAnimationFrame(() => tryScroll(attemptsLeft - 1));
+        cancelPendingScrollRef.current = () => window.cancelAnimationFrame(rafId);
+      } else {
+        const timerId = setTimeout(() => tryScroll(attemptsLeft - 1), 16);
+        cancelPendingScrollRef.current = () => clearTimeout(timerId);
+      }
+    };
+
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      const rafId = window.requestAnimationFrame(() => tryScroll(10));
+      cancelPendingScrollRef.current = () => window.cancelAnimationFrame(rafId);
+    } else {
+      const timerId = setTimeout(() => tryScroll(10), 0);
+      cancelPendingScrollRef.current = () => clearTimeout(timerId);
+    }
+  };
 
   const {
     containerRef: tabNavContainerRef,
@@ -145,7 +202,7 @@ export function AppTabBar({
                   aria-selected={activeTab === 'glossary'}
                   aria-controls="panel-glossary"
                   tabIndex={0}
-                  onClick={() => onSwitchTab('glossary')}
+                  onClick={handleGlossaryTabClick}
                   title={`${t('nav.glossary')} (Alt+3)`}
                   className={`flex items-center gap-1 lg:gap-1.5 px-2 lg:px-2.5 2xl:px-3 py-1.5 sm:py-2 text-xs font-bold border-b-2 transition-all cursor-pointer shrink-0 relative ${
                     activeTab === 'glossary'
@@ -161,9 +218,9 @@ export function AppTabBar({
                       {activeProject.glossary.length}
                     </Badge>
                   )}
-                  {activeProject && (activeProject.pendingGlossary || EMPTY_PENDING_GLOSSARY).length > 0 && (
+                  {activeProject && uniquePendingCount > 0 && (
                     <Badge tone="warning" className="ml-0.5">
-                      {t('glossary.pendingCount', { count: (activeProject.pendingGlossary || EMPTY_PENDING_GLOSSARY).length })}
+                      {t('glossary.pendingCount', { count: uniquePendingCount })}
                     </Badge>
                   )}
                 </button>
@@ -310,10 +367,19 @@ export function AppTabBar({
                     icon: Settings,
                     label: t('nav.glossary'),
                     shortcut: 'Alt+3',
-                    badge: activeProject && activeProject.glossary.length > 0 ? (
-                      <Badge tone="neutral" className="ml-0.5">
-                        {activeProject.glossary.length}
-                      </Badge>
+                    badge: activeProject && (activeProject.glossary.length > 0 || uniquePendingCount > 0) ? (
+                      <>
+                        {activeProject.glossary.length > 0 && (
+                          <Badge tone="neutral" className="ml-0.5">
+                            {activeProject.glossary.length}
+                          </Badge>
+                        )}
+                        {uniquePendingCount > 0 && (
+                          <Badge tone="warning" className="ml-0.5">
+                            {t('glossary.pendingCount', { count: uniquePendingCount })}
+                          </Badge>
+                        )}
+                      </>
                     ) : null,
                   },
                   {
@@ -354,7 +420,11 @@ export function AppTabBar({
                       type="button"
                       role="menuitem"
                       onClick={() => {
-                        onSwitchTab(tabItem.key);
+                        if (tabItem.key === 'glossary') {
+                          handleGlossaryTabClick();
+                        } else {
+                          onSwitchTab(tabItem.key);
+                        }
                         setShowMoreNavMenu(false);
                       }}
                       className={`w-full flex items-center justify-between px-3 py-2 text-xs font-medium transition-colors cursor-pointer ${
