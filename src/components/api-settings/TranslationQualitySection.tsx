@@ -7,6 +7,10 @@ export interface TranslationQualitySectionProps {
   setEnableAiQaCritique: (b: boolean) => void;
   enableAutoTargetedRepair?: boolean;
   setEnableAutoTargetedRepair?: (b: boolean) => void;
+  autoReviewAfterBatch?: boolean;
+  setAutoReviewAfterBatch?: (b: boolean) => void;
+  autoReviewMaxRounds?: number;
+  setAutoReviewMaxRounds?: (n: number) => void;
   enableSegmentTranslation: boolean;
   setEnableSegmentTranslation: (b: boolean) => void;
   includePinnedGlossary?: boolean;
@@ -20,6 +24,10 @@ export function TranslationQualitySection({
   setEnableAiQaCritique,
   enableAutoTargetedRepair = false,
   setEnableAutoTargetedRepair,
+  autoReviewAfterBatch = true,
+  setAutoReviewAfterBatch,
+  autoReviewMaxRounds = 2,
+  setAutoReviewMaxRounds,
   enableSegmentTranslation,
   setEnableSegmentTranslation,
   includePinnedGlossary = false,
@@ -95,6 +103,41 @@ export function TranslationQualitySection({
           >
             <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition duration-200 ${enableAutoTargetedRepair ? 'translate-x-4' : 'translate-x-0'}`} />
           </button>
+        </div>
+      )}
+
+      {/* Auto Review & Repair after Batch (Feature 178, default ON, max 2 rounds) */}
+      {setAutoReviewAfterBatch && (
+        <div className="flex items-center justify-between py-1 border-t border-parchment-2 pt-2 gap-3">
+          <div className="flex flex-col pr-2">
+            <span className="text-xs font-bold text-text-main">Tự động rà soát &amp; sửa đoạn sau lô dịch</span>
+            <span className="text-[10px] text-text-muted leading-relaxed">
+              Tự động rà soát và sửa cục bộ các chương lỗi đoạn ngay khi lô dịch hoàn tất (tối đa {autoReviewMaxRounds} vòng/chương).
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {setAutoReviewMaxRounds && (
+              <select
+                aria-label="Số vòng rà soát tối đa"
+                value={autoReviewMaxRounds}
+                onChange={(e) => setAutoReviewMaxRounds(Number(e.target.value))}
+                className="bg-ink border border-parchment-2 rounded-[2px] text-[11px] text-text-main px-1.5 py-0.5"
+              >
+                <option value={1}>1 vòng</option>
+                <option value={2}>2 vòng</option>
+                <option value={3}>3 vòng</option>
+              </select>
+            )}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoReviewAfterBatch}
+              onClick={() => setAutoReviewAfterBatch(!autoReviewAfterBatch)}
+              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none ${autoReviewAfterBatch ? 'bg-polish' : 'bg-parchment-2'}`}
+            >
+              <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition duration-200 ${autoReviewAfterBatch ? 'translate-x-4' : 'translate-x-0'}`} />
+            </button>
+          </div>
         </div>
       )}
 

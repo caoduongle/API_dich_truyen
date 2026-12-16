@@ -303,7 +303,7 @@ describe('useTranslationProcess Key Rotation & Quota Fast-Break Tests', () => {
     expect(keyRef.current).toBe(2);
   });
 
-  it('Feature 171 (US5): clears cleanly repaired chapters from failedIds while keeping chapters with remaining critical blockers', async () => {
+  it('Feature 171 / 178 (US1): routes local-defect chapters to reviewQueue instead of failedIds, keeping only severe chapters in failedIds', async () => {
     const projectWith2Failed: StoryProject = {
       ...mockProject,
       translationQueueState: {
@@ -331,6 +331,8 @@ describe('useTranslationProcess Key Rotation & Quota Fast-Break Tests', () => {
         updatedChapter: null,
         lastKeyIndex: 0,
         unresolvedCriticalCount: 0,
+        defectSeverity: 'clean',
+        reviewEntry: null,
       })
       .mockResolvedValueOnce({
         chapterId: 'chap-2',
@@ -342,6 +344,7 @@ describe('useTranslationProcess Key Rotation & Quota Fast-Break Tests', () => {
         lastKeyIndex: 0,
         unresolvedCriticalCount: 2,
         unresolvedIssueSummary: '2 thuật ngữ',
+        defectSeverity: 'local',
       });
 
     const hook = useTranslationProcess(props);
@@ -349,9 +352,174 @@ describe('useTranslationProcess Key Rotation & Quota Fast-Break Tests', () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
 
     const lastProjectSave = updateSpy.mock.calls.at(-1)?.[0] as StoryProject;
-    expect(lastProjectSave.translationQueueState?.failedIds).toEqual(['chap-2']);
-    expect(logs.some((l) => l.includes('Có 1 chương lỗi'))).toBe(true);
+    expect(lastProjectSave.translationQueueState?.failedIds).toBeUndefined();
+    expect(lastProjectSave.reviewQueue?.map((e) => e.chapterId)).toEqual(['chap-2']);
+    expect(lastProjectSave.reviewQueue?.[0].severity).toBe('local');
+    expect(logs.some((l) => l.includes('chương cần rà soát/sửa đoạn'))).toBe(true);
     expect(logs.some((l) => l.includes('2 thuật ngữ'))).toBe(true);
+
+    // Severe chapter (empty output / severe classification) remains in failedIds and handleRetryFailedChapters retries only severe
+    resetHarness();
+    const severeProj: StoryProject = {
+      ...mockProject,
+      translationQueueState: {
+        queueIds: ['chap-1', 'chap-2'],
+        currentIndex: 2,
+        mode: 'from_scratch',
+        skipFailedChapters: true,
+        failedIds: ['chap-1'],
+      },
+      reviewQueue: [
+        {
+          chapterId: 'chap-1',
+          chapterTitle: 'Chapter 1',
+          severity: 'severe',
+          status: 'severe_retranslate',
+          defectSummary: 'Bản dịch trống hoàn toàn',
+          defectCounts: [{ type: 'empty_output', count: 1, label: 'bản dịch rỗng' }],
+          affectedParagraphIndices: [],
+          unresolvedCriticalCount: 1,
+          detectedAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          contentFingerprint: '',
+          autoRepairAttempts: 0,
+        },
+        {
+          chapterId: 'chap-2',
+          chapterTitle: 'Chapter 2',
+          severity: 'local',
+          status: 'pending_auto_repair',
+          defectSummary: '1 thiếu đoạn',
+          defectCounts: [{ type: 'omission', count: 1, label: 'thiếu đoạn' }],
+          affectedParagraphIndices: [1],
+          unresolvedCriticalCount: 1,
+          detectedAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          contentFingerprint: 'abcd',
+          autoRepairAttempts: 0,
+        },
+      ],
+    };
+    const updateSpy2 = vi.fn();
+    execSpy.mockReset().mockResolvedValueOnce({
+      chapterId: 'chap-1',
+      success: true,
+      isOverload: false,
+      newGlossaryItems: [],
+      newPendingItems: [],
+      updatedChapter: null,
+      lastKeyIndex: 0,
+      defectSeverity: 'severe',
+    });
+
+    const severeHook = useTranslationProcess({
+      ...createProps({ activeProject: severeProj }),
+      onUpdateProject: updateSpy2,
+    });
+    severeHook.handleRetryFailedChapters();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    expect(execSpy.mock.calls[0][0].chapterMeta.id).toBe('chap-1');
+    const savedAfterSevereRetry = updateSpy2.mock.calls.at(-1)?.[0] as StoryProject;
+    expect(savedAfterSevereRetry.translationQueueState?.failedIds).toEqual(['chap-1']);
+    expect(savedAfterSevereRetry.reviewQueue?.some((e) => e.chapterId === 'chap-2')).toBe(true);
+  });
+
+  it('Feature 178 (US4): triggers post-batch auto-review for newly flagged local chapters before export backup when autoReviewAfterBatch is enabled', async () => {
+    const execSpy = vi.spyOn(chapterService, 'executeSingleChapterTranslation');
+    execSpy
+      .mockResolvedValueOnce({
+        chapterId: 'chap-1',
+        success: true,
+        isOverload: false,
+        newGlossaryItems: [],
+        newPendingItems: [],
+        updatedChapter: null,
+        lastKeyIndex: 0,
+        defectSeverity: 'clean',
+      })
+      .mockResolvedValueOnce({
+        chapterId: 'chap-2',
+        success: true,
+        isOverload: false,
+        newGlossaryItems: [],
+        newPendingItems: [],
+        updatedChapter: null,
+        lastKeyIndex: 0,
+        unresolvedCriticalCount: 1,
+        unresolvedIssueSummary: '1 thiếu đoạn',
+        defectSeverity: 'local',
+      })
+      .mockResolvedValueOnce({
+        chapterId: 'chap-3',
+        success: true,
+        isOverload: false,
+        newGlossaryItems: [],
+        newPendingItems: [],
+        updatedChapter: null,
+        lastKeyIndex: 0,
+        defectSeverity: 'clean',
+      });
+
+    const postBatchSpy = vi.fn().mockResolvedValue(undefined);
+    const phaseRef = { current: 'idle' as const };
+    const hook = useTranslationProcess({
+      ...createProps(),
+      autoReviewAfterBatch: true,
+      activeQueuePhaseRef: phaseRef,
+      onRunPostBatchAutoReview: postBatchSpy,
+    });
+
+    await hook.runTranslationLoop(mockProject.chapters, 0, []);
+
+    expect(postBatchSpy).toHaveBeenCalledTimes(1);
+    expect(postBatchSpy.mock.calls[0][0]).toEqual(['chap-2']);
+    expect(postBatchSpy.mock.calls[0][1]?.reviewQueue?.some((e: any) => e.chapterId === 'chap-2')).toBe(true);
+    expect(postBatchSpy.mock.calls[0][1]?.chapters?.find((c: any) => c.id === 'chap-2')?.status).toBe('completed');
+    expect(phaseRef.current).toBe('idle');
+  });
+
+  it('Feature 178 review regression: handleRetryFailedChapters retries severe chapters from reviewQueue even when translationQueueState is absent', async () => {
+    const execSpy = vi.spyOn(chapterService, 'executeSingleChapterTranslation').mockResolvedValue({
+      chapterId: 'chap-3',
+      success: true,
+      isOverload: false,
+      newGlossaryItems: [],
+      newPendingItems: [],
+      updatedChapter: null,
+      lastKeyIndex: 0,
+      defectSeverity: 'clean',
+      reviewEntry: null,
+    });
+
+    const projNoQueueState: StoryProject = {
+      ...mockProject,
+      translationQueueState: undefined,
+      reviewQueue: [
+        {
+          chapterId: 'chap-3',
+          chapterTitle: 'Chapter 3',
+          severity: 'severe',
+          status: 'severe_retranslate',
+          defectSummary: 'Bản dịch trống hoàn toàn',
+          defectCounts: [{ type: 'empty_output', count: 1, label: 'bản dịch rỗng' }],
+          affectedParagraphIndices: [],
+          unresolvedCriticalCount: 1,
+          detectedAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          contentFingerprint: '',
+          autoRepairAttempts: 0,
+        },
+      ],
+    };
+
+    const hook = useTranslationProcess(createProps({ activeProject: projNoQueueState }));
+    hook.handleRetryFailedChapters();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    expect(execSpy.mock.calls[0][0].chapterMeta.id).toBe('chap-3');
   });
 
   it('Feature 175: distinguishes prolonged RATE_LIMIT_RPM pause from daily QUOTA_EXHAUSTED_RPD and aborts parallel batch siblings immediately', async () => {

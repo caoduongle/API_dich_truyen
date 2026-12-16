@@ -17,10 +17,14 @@ export function ApiSettingsModal({ isOpen, onClose }: ApiSettingsModalProps) {
     warningParagraphMismatch,
     enableAiQaCritique,
     enableAutoTargetedRepair,
+    autoReviewAfterBatch,
+    autoReviewMaxRounds,
     enableSegmentTranslation,
     setWarningParagraphMismatch,
     setEnableAiQaCritique,
     setEnableAutoTargetedRepair,
+    setAutoReviewAfterBatch,
+    setAutoReviewMaxRounds,
     setEnableSegmentTranslation,
     handleSaveModel,
     handleAddApiKey,
@@ -52,6 +56,10 @@ export function ApiSettingsModal({ isOpen, onClose }: ApiSettingsModalProps) {
         setEnableAiQaCritique={setEnableAiQaCritique}
         enableAutoTargetedRepair={enableAutoTargetedRepair}
         setEnableAutoTargetedRepair={setEnableAutoTargetedRepair}
+        autoReviewAfterBatch={autoReviewAfterBatch}
+        setAutoReviewAfterBatch={setAutoReviewAfterBatch}
+        autoReviewMaxRounds={autoReviewMaxRounds}
+        setAutoReviewMaxRounds={setAutoReviewMaxRounds}
         enableSegmentTranslation={enableSegmentTranslation}
         setEnableSegmentTranslation={setEnableSegmentTranslation}
       />

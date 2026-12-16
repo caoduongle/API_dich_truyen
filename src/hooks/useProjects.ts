@@ -21,6 +21,11 @@ import {
 } from '../services/projectStorageQueue';
 import { useNotifications } from '../context/NotificationContext';
 import { isHanEquivalent } from '../lib/sinoNormalize';
+import {
+    hydrateLegacyReviewQueueFromChapters,
+    removeReviewEntries,
+    sanitizeReviewQueue,
+} from '../services/translation/defectClassifier';
 
 const DEFAULT_PROJECTS: any[] = [
     {
@@ -58,22 +63,28 @@ const DEFAULT_PROJECTS: any[] = [
 ];
 
 function normalizeProject(project: any): StoryProject {
+    const normalizedChapters = (project.chapters || []).map((c: any) => {
+        if ('sourceText' in c) {
+            return {
+                id: c.id,
+                title: c.title,
+                status: c.status || 'not_started',
+                createdAt: c.createdAt,
+                updatedAt: c.updatedAt
+            };
+        }
+        return c;
+    });
+    const validChapterIds = new Set<string>(normalizedChapters.map((c: any) => c.id));
+
     return {
         ...project,
         pendingGlossary: project.pendingGlossary || [],
         ignoredDuplicatePairs: project.ignoredDuplicatePairs || [],
-        chapters: (project.chapters || []).map((c: any) => {
-            if ('sourceText' in c) {
-                return {
-                    id: c.id,
-                    title: c.title,
-                    status: c.status || 'not_started',
-                    createdAt: c.createdAt,
-                    updatedAt: c.updatedAt
-                };
-            }
-            return c;
-        })
+        chapters: normalizedChapters,
+        ...(project.reviewQueue !== undefined
+            ? { reviewQueue: sanitizeReviewQueue(project.reviewQueue, validChapterIds) }
+            : {}),
     };
 }
 
@@ -132,6 +143,56 @@ export function useProjects() {
     const activeProject = useMemo(() => {
         return projects.find(p => p.id === activeProjectId);
     }, [projects, activeProjectId]);
+
+    const hydratedReviewProjectIdsRef = useRef<Set<string>>(new Set());
+
+    useEffect(() => {
+        if (!activeProject || activeProject.reviewQueue !== undefined) return;
+        if (hydratedReviewProjectIdsRef.current.has(activeProject.id)) return;
+        hydratedReviewProjectIdsRef.current.add(activeProject.id);
+
+        let cancelled = false;
+        const targetId = activeProject.id;
+
+        (async () => {
+            try {
+                const fullChapters = await getChaptersByProjectFromDB(targetId);
+                if (cancelled) return;
+                const latestProj = projectsRef.current.find(p => p.id === targetId);
+                if (!latestProj || latestProj.reviewQueue !== undefined) return;
+
+                const { reviewQueue, severeFailedIds } = hydrateLegacyReviewQueueFromChapters({
+                    chapters: fullChapters,
+                    glossary: latestProj.glossary,
+                    existingFailedIds: latestProj.translationQueueState?.failedIds,
+                });
+
+                const nextQueueState = latestProj.translationQueueState
+                    ? {
+                        ...latestProj.translationQueueState,
+                        failedIds: severeFailedIds,
+                    }
+                    : undefined;
+
+                const updatedProj: StoryProject = {
+                    ...latestProj,
+                    reviewQueue,
+                    ...(nextQueueState ? { translationQueueState: nextQueueState } : {}),
+                };
+
+                await enqueueProjectSave(updatedProj);
+                if (cancelled) return;
+                const normalized = normalizeProject(updatedProj);
+                setProjects(prev => prev.map(p => p.id === targetId ? normalized : p));
+            } catch (err) {
+                console.warn('[useProjects] Async reviewQueue hydration failed:', err);
+            }
+        })();
+
+        return () => {
+            cancelled = true;
+        };
+    }, [activeProject, setProjects]);
 
     const handleUpdateProject = useCallback(async (updatedProj: StoryProject) => {
         await enqueueProjectSave(updatedProj);
@@ -415,7 +476,22 @@ export function useProjects() {
             const targetProj = prev[idx];
 
             const updatedChapters = targetProj.chapters.filter(c => c.id !== chapId);
-            const updated: StoryProject = { ...targetProj, chapters: updatedChapters };
+            const updatedReviewQueue = targetProj.reviewQueue !== undefined
+                ? removeReviewEntries(targetProj.reviewQueue, [chapId])
+                : undefined;
+            const updatedQueueState = targetProj.translationQueueState
+                ? {
+                    ...targetProj.translationQueueState,
+                    queueIds: (targetProj.translationQueueState.queueIds || []).filter(id => id !== chapId),
+                    failedIds: (targetProj.translationQueueState.failedIds || []).filter(id => id !== chapId),
+                }
+                : undefined;
+            const updated: StoryProject = {
+                ...targetProj,
+                chapters: updatedChapters,
+                ...(updatedReviewQueue !== undefined ? { reviewQueue: updatedReviewQueue } : {}),
+                ...(updatedQueueState ? { translationQueueState: updatedQueueState } : {}),
+            };
             updatedToSave = updated;
 
             const next = [...prev];
@@ -644,7 +720,22 @@ export function useProjects() {
                 }
                 return c;
             });
-            const updatedProj = { ...targetProj, chapters: updatedChapters };
+            const resetSet = new Set(chapIds);
+            const updatedReviewQueue = targetProj.reviewQueue !== undefined
+                ? removeReviewEntries(targetProj.reviewQueue, resetSet)
+                : undefined;
+            const updatedQueueState = targetProj.translationQueueState
+                ? {
+                    ...targetProj.translationQueueState,
+                    failedIds: (targetProj.translationQueueState.failedIds || []).filter(id => !resetSet.has(id)),
+                }
+                : undefined;
+            const updatedProj: StoryProject = {
+                ...targetProj,
+                chapters: updatedChapters,
+                ...(updatedReviewQueue !== undefined ? { reviewQueue: updatedReviewQueue } : {}),
+                ...(updatedQueueState ? { translationQueueState: updatedQueueState } : {}),
+            };
             updatedToSave = updatedProj;
 
             const next = [...prev];

@@ -72,16 +72,19 @@ export interface UnifiedAuditIssue {
 export interface OpenInTranslatorOptions {
   snippet?: string;
   issueId?: string;
+  paragraphIndex?: number;
 }
 
 /**
- * Yêu cầu định vị & bôi đen câu văn lỗi khi chuyển từ Kiểm Định Hako sang Bàn Dịch
+ * Yêu cầu định vị & bôi đen câu văn lỗi khi chuyển từ Kiểm Định Hako / Danh Sách Rà Soát sang Bàn Dịch
  */
 export interface HighlightIntent {
   /** ID của chương truyện chứa đoạn lỗi cần mở */
   chapterId: string;
-  /** Đoạn trích dẫn văn bản tiếng Việt làm bằng chứng vi phạm */
-  snippet: string;
+  /** Đoạn trích dẫn văn bản tiếng Việt làm bằng chứng vi phạm (tùy chọn khi dùng paragraphIndex) */
+  snippet?: string;
+  /** Chỉ số đoạn (0-based) dùng để định vị fallback khi không có snippet */
+  paragraphIndex?: number;
   /** ID của thẻ lỗi tương ứng trong bộ kiểm định (nếu có) */
   issueId?: string;
   /** Thời điểm tạo yêu cầu (ms) */

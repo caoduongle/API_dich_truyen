@@ -21,6 +21,7 @@ import {
 } from '../crdtDocManager';
 import { DriveRestClient } from './driveRestClient';
 import { mergeGlossaryPreservingProfiles } from '../../lib/glossaryMatch';
+import { sanitizeReviewQueue } from '../translation/defectClassifier';
 
 export class DriveBundleSync {
   /**
@@ -80,6 +81,7 @@ export class DriveBundleSync {
       translationQueueState: project.translationQueueState,
       glossaryScanQueueState: project.glossaryScanQueueState,
       ignoredDuplicatePairs: project.ignoredDuplicatePairs,
+      ...(project.reviewQueue !== undefined ? { reviewQueue: project.reviewQueue } : {}),
     };
 
     return {
@@ -229,6 +231,19 @@ export class DriveBundleSync {
         updatedAt: c.updatedAt,
       }));
 
+      const validChapterIdSet = new Set(chaptersToSave.map((c) => c.id));
+      const sanitizedLocalReview = sanitizeReviewQueue(localProject?.reviewQueue, validChapterIdSet);
+      const sanitizedRemoteReview = sanitizeReviewQueue(bundle.project.reviewQueue, validChapterIdSet);
+      const mergedReviewMap = new Map(sanitizedLocalReview.map((entry) => [entry.chapterId, entry]));
+      for (const remoteEntry of sanitizedRemoteReview) {
+        const localEntry = mergedReviewMap.get(remoteEntry.chapterId);
+        if (!localEntry || remoteEntry.updatedAt > localEntry.updatedAt) {
+          mergedReviewMap.set(remoteEntry.chapterId, remoteEntry);
+        }
+      }
+      const hasReviewData =
+        localProject?.reviewQueue !== undefined || bundle.project.reviewQueue !== undefined;
+
       const mergedProject: StoryProject = {
         ...(localProject || {}),
         ...bundle.project,
@@ -238,6 +253,7 @@ export class DriveBundleSync {
           bundle.project.glossary || []
         ),
         chapters: updatedChaptersMeta,
+        ...(hasReviewData ? { reviewQueue: Array.from(mergedReviewMap.values()) } : {}),
         driveFileId,
         driveStorageFormat: 'bundle',
         updatedAt: new Date().toISOString(),
@@ -339,9 +355,13 @@ export class DriveBundleSync {
       updatedAt: c.updatedAt,
     }));
 
+    const importedValidIds = new Set(importedChaptersMeta.map((c) => c.id));
     const importedProject: StoryProject = {
       ...bundle.project,
       chapters: importedChaptersMeta,
+      ...(bundle.project.reviewQueue !== undefined
+        ? { reviewQueue: sanitizeReviewQueue(bundle.project.reviewQueue, importedValidIds) }
+        : {}),
       driveFileId,
       driveStorageFormat: 'bundle',
       isShared: true,

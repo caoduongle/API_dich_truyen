@@ -13,3 +13,6 @@ export * from './translationValidation';
 export * from './targetedRepair';
 export * from './structureParity';
 export * from './paragraphAnchor';
+export * from './defectClassifier';
+export * from './paragraphAlignment';
+export * from './autoReviewRepair';

@@ -1,4 +1,4 @@
-import { Chapter, ChapterMetadata, GlossaryItem, PendingGlossaryItem } from '../types';
+import { Chapter, ChapterMetadata, ChapterDefectSeverity, ChapterReviewEntry, GlossaryItem, PendingGlossaryItem } from '../types';
 import { getChapterFromDB, saveChapterToDB } from './db';
 import { classifyDiscoveredEntitiesForGlossary, filterGlossaryForChapter } from '../lib/glossaryMatch';
 import {
@@ -21,7 +21,11 @@ import {
   repairChapterCriticalIssuesDirect,
 } from './directTranslationEngine';
 import { ContinuityContext, DiscoveredEntity, DirectQaCritiqueIssue } from './translation/types';
-import { evaluateFinalPartialFallback } from './translation/translationValidation';
+import {
+  buildChapterReviewEntry,
+  classifyChapterDefect,
+  evaluateFinalPartialFallback,
+} from './translation/index';
 import type { GeminiWaitStatusInfo } from './gemini/types';
 
 export { buildChapterContinuityContext, resolvePreviousChapterId };
@@ -78,6 +82,8 @@ export interface SingleChapterResult {
   unresolvedCriticalCount?: number;
   unresolvedIssueSummary?: string;
   hasPartialFallback?: boolean;
+  defectSeverity?: ChapterDefectSeverity;
+  reviewEntry?: ChapterReviewEntry | null;
 }
 
 export interface TranslateChapterParams {
@@ -176,6 +182,7 @@ export async function executeSingleChapterTranslation({
       newPendingItems: [],
       updatedChapter: null,
       lastKeyIndex: startKeyIndex,
+      defectSeverity: 'severe',
     };
   }
 
@@ -675,6 +682,19 @@ export async function executeSingleChapterTranslation({
     ? cleanPolished.split(/\n+/).map((l) => l.trim()).filter((l) => l.length > 0)
     : cleanRaw.split(/\n+/).map((l) => l.trim()).filter((l) => l.length > 0);
 
+  const effectiveQaIssues =
+    enableAiQaCritique && qaRunSucceeded
+      ? detectedQaIssues
+      : !enableAiQaCritique
+      ? postPolishDeterministicIssues
+      : postPolishDeterministicIssues.length > 0
+      ? mergeAndDeduplicateQaIssues({
+          deterministicIssues: postPolishDeterministicIssues,
+          aiIssues: (chapter.qaIssues || []) as DirectQaCritiqueIssue[],
+          translatedText: currentTextToPolish,
+        })
+      : chapter.qaIssues || [];
+
   const updatedFullChapter: Chapter = {
     ...chapter,
     rawTranslation: cleanRaw,
@@ -683,14 +703,13 @@ export async function executeSingleChapterTranslation({
     translatedLines,
     status: 'completed',
     updatedAt: new Date().toISOString(),
-    qaIssues: enableAiQaCritique && qaRunSucceeded ? detectedQaIssues : chapter.qaIssues,
+    qaIssues: effectiveQaIssues,
   };
   await saveChapterToDB(updatedFullChapter);
 
-  const unresolvedCriticals =
-    enableAiQaCritique && qaRunSucceeded
-      ? detectedQaIssues.filter((iss) => iss && iss.severity === 'critical' && !iss.repaired)
-      : [];
+  const unresolvedCriticals = effectiveQaIssues.filter(
+    (iss) => iss && iss.severity === 'critical' && !iss.repaired
+  );
   const summaryParts: string[] = [];
   if (unresolvedCriticals.length > 0) {
     const countByType = new Map<string, number>();
@@ -710,10 +729,6 @@ export async function executeSingleChapterTranslation({
       summaryParts.push(`${cnt} ${labelMap[t] || t}`);
     }
   }
-  const effectiveCriticalsForFallback =
-    enableAiQaCritique && qaRunSucceeded
-      ? unresolvedCriticals
-      : postPolishDeterministicIssues.filter((iss) => iss && iss.severity === 'critical' && !iss.repaired);
   const finalFallbackEval = evaluateFinalPartialFallback({
     sourceText: chapter.sourceText,
     finalText: cleanPolished || cleanRaw,
@@ -721,9 +736,26 @@ export async function executeSingleChapterTranslation({
     rawHasPartialFallback,
     lastPolishIsPartial,
     qaRunSucceeded,
-    unresolvedCriticals: effectiveCriticalsForFallback,
+    unresolvedCriticals,
   });
   const hasPartialFallback = finalFallbackEval.isPartialFallback;
+
+  const finalTranslatedText = cleanPolished || cleanRaw;
+  const defectClassification = classifyChapterDefect({
+    sourceText: chapter.sourceText,
+    translatedText: finalTranslatedText,
+    qaIssues: effectiveQaIssues,
+    isPartialFallback: hasPartialFallback,
+    executionSucceeded: true,
+    chapterStatus: updatedFullChapter.status,
+  });
+  const reviewEntry = buildChapterReviewEntry({
+    chapterId: chapter.id,
+    chapterTitle: chapter.title,
+    sourceText: chapter.sourceText,
+    translatedText: finalTranslatedText,
+    classification: defectClassification,
+  });
 
   addLog(`${logPrefix} Đã biên phiên dịch hoàn chỉnh chương: ${chapter.title}`, 'success');
 
@@ -738,5 +770,7 @@ export async function executeSingleChapterTranslation({
     unresolvedCriticalCount: unresolvedCriticals.length,
     ...(summaryParts.length > 0 ? { unresolvedIssueSummary: summaryParts.join(', ') } : {}),
     ...(hasPartialFallback ? { hasPartialFallback: true } : {}),
+    defectSeverity: defectClassification.severity,
+    reviewEntry,
   };
 }

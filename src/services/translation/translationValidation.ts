@@ -94,6 +94,11 @@ export {
 const HAN_RUN_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]{2,}/;
 const HAN_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/;
 
+export function hasHanLeakInParagraph(paragraph: string): boolean {
+  if (!paragraph) return false;
+  return HAN_CHAR_RE.test(paragraph);
+}
+
 export function splitNonEmptyParagraphs(text: string): string[] {
   if (!text) return [];
   return text
@@ -161,8 +166,8 @@ export function checkGlossaryCompliance(params: {
   for (let pIdx = 0; pIdx < translatedParagraphs.length; pIdx++) {
     const transPara = translatedParagraphs[pIdx];
 
-    // Kiểm tra sót chữ Hán (>= 2 ký tự Hán liên tiếp)
-    const leakMatch = HAN_RUN_RE.exec(transPara);
+    // Kiểm tra sót chữ Hán (bắt cả ký tự đơn lẻ lẫn cụm chữ Hán chưa chuyển ngữ)
+    const leakMatch = HAN_RUN_RE.exec(transPara) || HAN_CHAR_RE.exec(transPara);
     if (leakMatch) {
       issues.push({
         type: 'raw_leak',
@@ -1294,7 +1299,7 @@ export function evaluateFinalPartialFallback(
   }
 
   const finalParas = splitNonEmptyParagraphs(cleanFinal);
-  const hasHanLeftover = finalParas.some((p) => HAN_RUN_RE.test(p)) || countHanChars(cleanFinal) > 0;
+  const hasHanLeftover = finalParas.some((p) => hasHanLeakInParagraph(p)) || countHanChars(cleanFinal) > 0;
   if (hasHanLeftover) {
     return { isPartialFallback: true, reason: 'Bản dịch cuối vẫn còn sót chữ Hán chưa chuyển ngữ' };
   }

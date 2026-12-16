@@ -175,6 +175,29 @@ export function useAIConfig() {
         }
     });
 
+    const [autoReviewAfterBatch, setAutoReviewAfterBatch] = useState<boolean>(() => {
+        try {
+            return localStorage.getItem('enable_auto_review_after_batch') !== 'false';
+        } catch {
+            return true;
+        }
+    });
+
+    const [autoReviewMaxRounds, setAutoReviewMaxRoundsState] = useState<number>(() => {
+        try {
+            const raw = Number(localStorage.getItem('auto_review_max_rounds'));
+            if (Number.isFinite(raw) && raw >= 1 && raw <= 3) return Math.floor(raw);
+            return 2;
+        } catch {
+            return 2;
+        }
+    });
+
+    const setAutoReviewMaxRounds = useCallback((rounds: number) => {
+        const clamped = Math.max(1, Math.min(3, Math.floor(Number(rounds) || 2)));
+        setAutoReviewMaxRoundsState(clamped);
+    }, []);
+
     const [enableSegmentTranslation, setEnableSegmentTranslation] = useState<boolean>(() => {
         const stored = localStorage.getItem('enable_segment_translation');
         return stored === 'true';
@@ -246,6 +269,18 @@ export function useAIConfig() {
             localStorage.setItem('enable_auto_targeted_repair', String(enableAutoTargetedRepair));
         } catch {}
     }, [enableAutoTargetedRepair]);
+
+    useEffect(() => {
+        try {
+            localStorage.setItem('enable_auto_review_after_batch', String(autoReviewAfterBatch));
+        } catch {}
+    }, [autoReviewAfterBatch]);
+
+    useEffect(() => {
+        try {
+            localStorage.setItem('auto_review_max_rounds', String(autoReviewMaxRounds));
+        } catch {}
+    }, [autoReviewMaxRounds]);
 
     useEffect(() => {
         localStorage.setItem('enable_segment_translation', String(enableSegmentTranslation));
@@ -417,6 +452,10 @@ export function useAIConfig() {
         setEnableAiQaCritique,
         enableAutoTargetedRepair,
         setEnableAutoTargetedRepair,
+        autoReviewAfterBatch,
+        setAutoReviewAfterBatch,
+        autoReviewMaxRounds,
+        setAutoReviewMaxRounds,
         enableSegmentTranslation,
         setEnableSegmentTranslation,
         providerMode,

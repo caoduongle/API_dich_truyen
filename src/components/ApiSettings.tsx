@@ -43,6 +43,10 @@ export interface ApiSettingsProps {
   setEnableAiQaCritique: (b: boolean) => void;
   enableAutoTargetedRepair?: boolean;
   setEnableAutoTargetedRepair?: (b: boolean) => void;
+  autoReviewAfterBatch?: boolean;
+  setAutoReviewAfterBatch?: (b: boolean) => void;
+  autoReviewMaxRounds?: number;
+  setAutoReviewMaxRounds?: (n: number) => void;
   enableSegmentTranslation: boolean;
   setEnableSegmentTranslation: (b: boolean) => void;
 }
@@ -65,6 +69,10 @@ export default function ApiSettings({
   setEnableAiQaCritique,
   enableAutoTargetedRepair = false,
   setEnableAutoTargetedRepair,
+  autoReviewAfterBatch = true,
+  setAutoReviewAfterBatch,
+  autoReviewMaxRounds = 2,
+  setAutoReviewMaxRounds,
   enableSegmentTranslation,
   setEnableSegmentTranslation,
 }: ApiSettingsProps) {
@@ -436,6 +444,10 @@ export default function ApiSettings({
               setEnableAiQaCritique={setEnableAiQaCritique}
               enableAutoTargetedRepair={enableAutoTargetedRepair}
               setEnableAutoTargetedRepair={setEnableAutoTargetedRepair}
+              autoReviewAfterBatch={autoReviewAfterBatch}
+              setAutoReviewAfterBatch={setAutoReviewAfterBatch}
+              autoReviewMaxRounds={autoReviewMaxRounds}
+              setAutoReviewMaxRounds={setAutoReviewMaxRounds}
               enableSegmentTranslation={enableSegmentTranslation}
               setEnableSegmentTranslation={setEnableSegmentTranslation}
               includePinnedGlossary={includePinnedGlossary}

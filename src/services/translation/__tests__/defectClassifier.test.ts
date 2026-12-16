@@ -1,0 +1,240 @@
+import { describe, it, expect } from 'vitest';
+import {
+  buildChapterReviewEntry,
+  classifyChapterDefect,
+  computeChapterContentFingerprint,
+  hydrateLegacyReviewQueueFromChapters,
+  sanitizeReviewQueue,
+} from '../defectClassifier';
+import { Chapter } from '../../../types';
+
+describe('defectClassifier (Feature 178)', () => {
+  it('classifies empty, <10% translated, >=50% Han-leak, and >=50% missing paragraphs as severe', () => {
+    const source20 = Array.from({ length: 20 }, (_, i) => `第${i + 1}段内容在这里。`).join('\n\n');
+
+    // Empty output -> severe
+    const emptyRes = classifyChapterDefect({
+      sourceText: source20,
+      translatedText: '   ',
+    });
+    expect(emptyRes.severity).toBe('severe');
+
+    // < 10% translated (1/20 = 5%) -> severe
+    const nearEmptyRes = classifyChapterDefect({
+      sourceText: source20,
+      translatedText: 'Đoạn 1 đã dịch.',
+    });
+    expect(nearEmptyRes.severity).toBe('severe');
+
+    // >= 50% Han leak (10/20 = 50%) -> severe
+    const halfHan = Array.from({ length: 20 }, (_, i) =>
+      i < 10 ? `Đoạn ${i + 1} còn chữ 汉字.` : `Đoạn ${i + 1} sạch sẽ.`
+    ).join('\n\n');
+    const hanSevere = classifyChapterDefect({
+      sourceText: source20,
+      translatedText: halfHan,
+    });
+    expect(hanSevere.severity).toBe('severe');
+
+    // >= 50% missing paragraphs (10/20 translated, 10 missing) -> severe
+    const halfMissing = Array.from({ length: 10 }, (_, i) => `Đoạn ${i + 1} sạch sẽ.`).join('\n\n');
+    const missingSevere = classifyChapterDefect({
+      sourceText: source20,
+      translatedText: halfMissing,
+    });
+    expect(missingSevere.severity).toBe('severe');
+  });
+
+  it('classifies <50% local defects (1 missing, few Han leaks, critical QA issues, local fallback) as local', () => {
+    const source10 = Array.from({ length: 10 }, (_, i) => `第${i + 1}段。`).join('\n\n');
+    const translated9 = Array.from({ length: 9 }, (_, i) => `Đoạn ${i + 1} đã dịch.`).join('\n\n');
+
+    const localRes = classifyChapterDefect({
+      sourceText: source10,
+      translatedText: translated9,
+      qaIssues: [
+        {
+          type: 'omission',
+          severity: 'critical',
+          targetText: '',
+          description: 'Thiếu 1 đoạn so với bản gốc',
+        },
+        {
+          type: 'raw_leak',
+          severity: 'critical',
+          targetText: 'Đoạn 2 còn 剑.',
+          description: 'Đoạn 2 còn sót 1 chữ Hán',
+          paragraphIndex: 1,
+        },
+      ],
+    });
+
+    expect(localRes.severity).toBe('local');
+    expect(localRes.defectSummary).toContain('1 thiếu đoạn');
+    expect(localRes.defectSummary).toContain('1 sót chữ Hán');
+    expect(localRes.affectedParagraphIndices).toEqual([1]);
+
+    // Local partial fallback (<50%)
+    const localFallback = classifyChapterDefect({
+      sourceText: source10,
+      translatedText: Array.from({ length: 10 }, (_, i) =>
+        i === 0 ? 'Đoạn 1 còn 字.' : `Đoạn ${i + 1} đã dịch.`
+      ).join('\n\n'),
+      isPartialFallback: true,
+    });
+    expect(localFallback.severity).toBe('local');
+  });
+
+  it('prioritizes severe over local when both conditions are present and skips not_started chapters', () => {
+    const source10 = Array.from({ length: 10 }, (_, i) => `第${i + 1}段。`).join('\n\n');
+    const translated10With6Han = Array.from({ length: 10 }, (_, i) =>
+      i < 6 ? `Đoạn ${i + 1} còn 字.` : `Đoạn ${i + 1} sạch.`
+    ).join('\n\n');
+
+    const bothRes = classifyChapterDefect({
+      sourceText: source10,
+      translatedText: translated10With6Han,
+      qaIssues: [
+        {
+          type: 'addition',
+          severity: 'critical',
+          targetText: 'Đoạn thừa',
+          description: 'Thừa 1 đoạn',
+          paragraphIndex: 9,
+        },
+      ],
+    });
+    expect(bothRes.severity).toBe('severe');
+
+    const notStartedRes = classifyChapterDefect({
+      sourceText: source10,
+      translatedText: '',
+      chapterStatus: 'not_started',
+    });
+    expect(notStartedRes.severity).toBe('clean');
+  });
+
+  it('computes deterministic fingerprint, sanitizes untrusted reviewQueue, and hydrates legacy chapters', () => {
+    const fp1 = computeChapterContentFingerprint('原文1', 'Bản dịch 1');
+    const fp2 = computeChapterContentFingerprint('原文1', 'Bản dịch 1 (sửa)');
+    expect(fp1).not.toBe(fp2);
+    expect(computeChapterContentFingerprint('  原文1 ', 'Bản dịch 1  ')).toBe(fp1);
+
+    const sanitized = sanitizeReviewQueue(
+      [
+        {
+          chapterId: 'chap-1',
+          chapterTitle: 'Chương 1',
+          severity: 'local',
+          status: 'severe_retranslate', // invalid combination for local -> normalized
+          defectSummary: '1 thiếu đoạn',
+          defectCounts: [{ type: 'omission', count: 1, label: 'thiếu đoạn' }],
+          affectedParagraphIndices: [4, -1, 2, 2, 'bad'],
+          unresolvedCriticalCount: 1,
+          autoRepairAttempts: 1,
+        },
+        {
+          chapterId: 'orphan-chap',
+          severity: 'severe',
+        },
+        null,
+      ],
+      new Set(['chap-1'])
+    );
+    expect(sanitized).toHaveLength(1);
+    expect(sanitized[0].status).toBe('pending_auto_repair');
+    expect(sanitized[0].affectedParagraphIndices).toEqual([2, 4]);
+
+    const legacyChapters: Chapter[] = [
+      {
+        id: 'chap-local',
+        title: 'Chương Local',
+        sourceText: 'A\n\nB\n\nC\n\nD',
+        rawTranslation: '1\n\n2\n\n3',
+        polishedTranslation: '1\n\n2\n\n3',
+        paragraphs: ['A', 'B', 'C', 'D'],
+        translatedLines: ['1', '2', '3'],
+        status: 'completed',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        qaIssues: [
+          {
+            type: 'omission',
+            severity: 'critical',
+            targetText: '',
+            description: 'Thiếu 1 đoạn',
+          },
+        ],
+      },
+      {
+        id: 'chap-severe',
+        title: 'Chương Severe',
+        sourceText: 'A\n\nB\n\nC\n\nD',
+        rawTranslation: '',
+        polishedTranslation: '',
+        paragraphs: ['A', 'B', 'C', 'D'],
+        translatedLines: [],
+        status: 'completed',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+
+    const hydrated = hydrateLegacyReviewQueueFromChapters({
+      chapters: legacyChapters,
+      existingFailedIds: ['chap-local', 'chap-severe'],
+    });
+    expect(hydrated.severeFailedIds).toEqual(['chap-severe']);
+    expect(hydrated.reviewQueue).toHaveLength(2);
+    expect(hydrated.reviewQueue.find((e) => e.chapterId === 'chap-local')?.severity).toBe('local');
+    expect(hydrated.reviewQueue.find((e) => e.chapterId === 'chap-severe')?.severity).toBe('severe');
+
+    const built = buildChapterReviewEntry({
+      chapterId: 'chap-local',
+      chapterTitle: 'Chương Local',
+      sourceText: 'A',
+      translatedText: '1',
+      classification: classifyChapterDefect({
+        sourceText: 'A',
+        translatedText: '1',
+      }),
+    });
+    expect(built).toBeNull();
+  });
+
+  it('classifies standalone Han leak or paragraph count mismatch as local even when qaIssues is empty', () => {
+    const source5 = Array.from({ length: 5 }, (_, i) => `第${i + 1}段。`).join('\n\n');
+    const translatedWithHan = [
+      'Đoạn 1 sạch.',
+      'Đoạn 2 sót 剑.',
+      'Đoạn 3 sạch.',
+      'Đoạn 4 sạch.',
+      'Đoạn 5 sạch.',
+    ].join('\n\n');
+
+    const hanOnly = classifyChapterDefect({
+      sourceText: source5,
+      translatedText: translatedWithHan,
+      qaIssues: [],
+    });
+    expect(hanOnly.severity).toBe('local');
+    expect(hanOnly.defectSummary).toContain('sót chữ Hán');
+    expect(hanOnly.affectedParagraphIndices).toEqual([1]);
+
+    const missingOnly = classifyChapterDefect({
+      sourceText: source5,
+      translatedText: ['Đoạn 1.', 'Đoạn 2.', 'Đoạn 3.', 'Đoạn 4.'].join('\n\n'),
+      qaIssues: [],
+    });
+    expect(missingOnly.severity).toBe('local');
+    expect(missingOnly.defectSummary).toContain('1 thiếu đoạn');
+
+    const extraOnly = classifyChapterDefect({
+      sourceText: source5,
+      translatedText: Array.from({ length: 6 }, (_, i) => `Đoạn ${i + 1}.`).join('\n\n'),
+      qaIssues: [],
+    });
+    expect(extraOnly.severity).toBe('local');
+    expect(extraOnly.defectSummary).toContain('1 thừa đoạn');
+  });
+});

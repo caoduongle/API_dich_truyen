@@ -2,7 +2,15 @@
  * Shared Type Definitions for Translation Pipeline Modularization
  */
 
-import { GlossaryItem, GlossaryType, QaIssueType } from '../../types';
+import {
+  Chapter,
+  ChapterDefectSeverity,
+  ChapterReviewEntry,
+  DefectTypeCount,
+  GlossaryItem,
+  GlossaryType,
+  QaIssueType,
+} from '../../types';
 import type { GeminiWaitStatusInfo } from '../gemini/types';
 
 export interface ContinuityContext {
@@ -229,4 +237,39 @@ export interface DirectQaCritiqueResult {
   isValid: boolean;
   issues: DirectQaCritiqueIssue[];
   successKeyIndex: number;
+}
+
+export interface ChapterDefectClassification {
+  severity: ChapterDefectSeverity;
+  severeReasons: string[];
+  localIssues: DirectQaCritiqueIssue[];
+  affectedParagraphIndices: number[];
+  defectCounts: DefectTypeCount[];
+  defectSummary: string;
+  sourceParagraphCount: number;
+  translatedParagraphCount: number;
+  affectedRatio: number;
+}
+
+export interface AutoReviewRoundResult {
+  round: number;
+  repairedParagraphIndices: number[];
+  rejectedParagraphIndices: number[];
+  recoveredOmissionCount: number;
+  removedAdditionCount: number;
+  remainingCriticalCount: number;
+  progressed: boolean;
+  rejectionReasons?: Record<number, string>;
+}
+
+export interface ChapterAutoReviewOutcome {
+  chapterId: string;
+  finalStatus: 'resolved' | 'needs_human_review' | 'severe_retranslate' | 'aborted' | 'quota_exhausted';
+  roundsExecuted: number;
+  totalRepairedSegments: number;
+  remainingCriticalCount: number;
+  reason?: string;
+  updatedChapter?: Chapter;
+  updatedReviewEntry?: ChapterReviewEntry | null;
+  lastKeyIndex: number;
 }

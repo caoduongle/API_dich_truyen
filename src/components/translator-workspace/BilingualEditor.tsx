@@ -7,7 +7,11 @@ import { ChapterMetadata, GlossaryItem, StoryProject } from '../../types';
 import { useNotifications } from '../NotificationSystem';
 import { cleanChineseText } from '../../utils/textCleaner';
 import { UnifiedAuditPanel } from './UnifiedAuditPanel';
-import { scrollAndSelectInTextarea, findSnippetLocationInText } from '../../utils/textareaHighlight';
+import {
+  scrollAndSelectInTextarea,
+  scrollAndSelectParagraphInTextarea,
+  findSnippetLocationInText,
+} from '../../utils/textareaHighlight';
 import type { QualityIssue } from '../../types/hakoChecker';
 import type { DirectQaCritiqueIssue } from '../../services/directTranslationEngine';
 import type { UnifiedAuditIssue, HighlightIntent } from '../../types/audit';
@@ -152,17 +156,23 @@ export const BilingualEditor = React.memo(function BilingualEditor({
   const [selectedContext, setSelectedContext] = useState('');
   const snippetHandledRef = useRef<string | null>(null);
 
-  // Auto-scroll & Highlight khi có highlightIntent hoặc initialHighlightSnippet từ Hako Checker
+  // Auto-scroll & Highlight khi có highlightIntent hoặc initialHighlightSnippet từ Hako Checker / Review Queue
   useEffect(() => {
     const effectiveSnippet = highlightIntent?.snippet || initialHighlightSnippet;
-    if (!effectiveSnippet || effectiveSnippet.trim() === '') {
+    const hasSnippet = Boolean(effectiveSnippet && effectiveSnippet.trim() !== '');
+    const hasParagraphIndex =
+      typeof highlightIntent?.paragraphIndex === 'number' &&
+      Number.isInteger(highlightIntent.paragraphIndex) &&
+      highlightIntent.paragraphIndex >= 0;
+
+    if (!hasSnippet && !hasParagraphIndex) {
       snippetHandledRef.current = null;
       return;
     }
 
     const intentKey = highlightIntent
-      ? `${highlightIntent.chapterId}:${highlightIntent.timestamp || 0}:${highlightIntent.snippet}`
-      : effectiveSnippet;
+      ? `${highlightIntent.chapterId}:${highlightIntent.timestamp || 0}:${highlightIntent.snippet || ''}:${highlightIntent.paragraphIndex ?? ''}`
+      : effectiveSnippet!;
 
     if (snippetHandledRef.current === intentKey) {
       return;
@@ -175,10 +185,18 @@ export const BilingualEditor = React.memo(function BilingualEditor({
 
     // 1. Tự động xác định phân vùng dịch phù hợp: kiểm tra polished trước, sau đó raw
     let targetStage: 'raw' | 'polished' = activeStage;
-    if (polishedTranslation && findSnippetLocationInText(polishedTranslation, effectiveSnippet)) {
-      targetStage = 'polished';
-    } else if (rawTranslation && findSnippetLocationInText(rawTranslation, effectiveSnippet)) {
-      targetStage = 'raw';
+    if (hasSnippet) {
+      if (polishedTranslation && findSnippetLocationInText(polishedTranslation, effectiveSnippet)) {
+        targetStage = 'polished';
+      } else if (rawTranslation && findSnippetLocationInText(rawTranslation, effectiveSnippet)) {
+        targetStage = 'raw';
+      }
+    } else if (hasParagraphIndex) {
+      if (polishedTranslation && polishedTranslation.trim()) {
+        targetStage = 'polished';
+      } else if (rawTranslation && rawTranslation.trim()) {
+        targetStage = 'raw';
+      }
     }
 
     // Nếu cần chuyển stage, chuyển đổi trước và đợi render tiếp theo để textarea DOM mount
@@ -190,10 +208,17 @@ export const BilingualEditor = React.memo(function BilingualEditor({
     // Đánh dấu intentKey đã được tiếp nhận xử lý
     snippetHandledRef.current = intentKey;
 
-    // 2. Chờ DOM và textarea sẵn sàng rồi cuộn và bôi chọn
+    // 2. Chờ DOM và textarea sẵn sàng rồi cuộn và bôi chọn (ưu tiên snippet, fallback paragraphIndex)
     const timer = setTimeout(() => {
       const targetRef = targetStage === 'polished' ? polishedTextareaRef : rawTextareaRef;
-      const success = scrollAndSelectInTextarea(targetRef.current, effectiveSnippet);
+      const snippetMatched = hasSnippet
+        ? scrollAndSelectInTextarea(targetRef.current, effectiveSnippet)
+        : false;
+      const paragraphMatched =
+        !snippetMatched && hasParagraphIndex
+          ? scrollAndSelectParagraphInTextarea(targetRef.current, highlightIntent?.paragraphIndex)
+          : false;
+      const success = snippetMatched || paragraphMatched;
 
       if (success) {
         showToast({

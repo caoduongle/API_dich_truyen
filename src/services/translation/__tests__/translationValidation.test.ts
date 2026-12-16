@@ -200,4 +200,20 @@ describe('classifyTranslationOutcome', () => {
       expect(issues[0].expectedTerm?.chinese).toBe('煞宗');
     });
   });
+
+  describe('hasHanLeakInParagraph (Feature 178)', () => {
+    it('detects both single leftover Han character and multi-character Han runs consistently', async () => {
+      const { hasHanLeakInParagraph } = await import('../translationValidation');
+      expect(hasHanLeakInParagraph('Đoạn văn sạch hoàn toàn.')).toBe(false);
+      expect(hasHanLeakInParagraph('Đoạn văn còn sót 1 chữ 剑 ở giữa.')).toBe(true);
+      expect(hasHanLeakInParagraph('Đoạn văn còn sót cụm 汉字 ở giữa.')).toBe(true);
+
+      const singleLeakIssues = checkGlossaryCompliance({
+        sourceText: '一把剑。',
+        translatedText: 'Một thanh 剑.',
+        glossary: [],
+      });
+      expect(singleLeakIssues.some((i) => i.type === 'raw_leak' && i.severity === 'critical')).toBe(true);
+    });
+  });
 });

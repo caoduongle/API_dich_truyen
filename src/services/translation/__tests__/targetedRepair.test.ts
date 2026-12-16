@@ -6,6 +6,7 @@ import { mapQaIssueToUnified, calculateAuditScore } from '../../auditBridgeServi
 import * as directGeminiClient from '../../directGeminiClient';
 import * as db from '../../db';
 import * as directEngine from '../../directTranslationEngine';
+import * as aiProviderStorage from '../../../utils/aiProviderStorage';
 
 describe('Targeted Paragraph Repair Service (US4 / FR-016 - FR-025)', () => {
   beforeEach(() => {
@@ -495,5 +496,232 @@ describe('Targeted Paragraph Repair Service (US4 / FR-016 - FR-025)', () => {
       '"Các ngươi rốt cuộc đang tìm gì?" Tiền Thương Nhất hỏi.',
       'Mọi người đều im lặng không nói.',
     ]);
+  });
+
+  it('Feature 178 (US2 / SC-002 / SC-005): repairs 1 alignment omission + 1 Han leak on a 20-paragraph chapter with <= 2 API calls while preserving 18 clean paragraphs byte-for-byte', async () => {
+    const sourceParas = [
+      '第二章 试炼',
+      ...Array.from({ length: 19 }, (_, idx) =>
+        idx === 4
+          ? '“这里究竟发生了什么？”林动低声问道！'
+          : `第${idx + 1}段讲述林动在山谷中谨慎前行的过程。`
+      ),
+    ];
+    const cleanTargetParas = [
+      'Chương 2: Thí Luyện',
+      ...Array.from({ length: 19 }, (_, idx) => {
+        if (idx === 4) return ''; // omitted!
+        if (idx === 11) return 'Đoạn thứ 12 kể về Lâm Động cẩn thận tiến bước 汉字 trong sơn cốc.';
+        return `Đoạn thứ ${idx + 1} kể về Lâm Động cẩn thận tiến bước trong sơn cốc.`;
+      }),
+    ].filter(Boolean);
+
+    const sourceText = sourceParas.join('\n\n');
+    const translatedText = cleanTargetParas.join('\n\n');
+
+    const callSpy = vi
+      .spyOn(directGeminiClient, 'callGeminiDirect')
+      .mockImplementation(async ({ prompt }) => {
+        if (prompt.includes('这里究竟发生了什么')) {
+          return {
+            text: JSON.stringify({
+              repairedParagraph: '"Rốt cuộc nơi này đã xảy ra chuyện gì?" Lâm Động khẽ hỏi!',
+            }),
+            successKeyIndex: 0,
+          };
+        }
+        return {
+          text: JSON.stringify({
+            repairedParagraph: 'Đoạn thứ 12 kể về Lâm Động cẩn thận tiến bước trong sơn cốc.',
+          }),
+          successKeyIndex: 0,
+        };
+      });
+
+    const result = await repairChapterCriticalIssuesDirect({
+      sourceText,
+      translatedText,
+      issues: [
+        {
+          type: 'raw_leak',
+          severity: 'critical',
+          targetText: 'Đoạn thứ 12 kể về Lâm Động cẩn thận tiến bước 汉字 trong sơn cốc.',
+          description: 'Đoạn 12 còn sót chữ Hán ("汉字").',
+          paragraphIndex: 11,
+          source: 'deterministic',
+        },
+        {
+          type: 'omission',
+          severity: 'critical',
+          targetText: '',
+          description: '[Cấu trúc 1-1] Số đoạn/dòng thân bài bị lệch so với bản gốc (18 đoạn so với 19 đoạn gốc).',
+          source: 'deterministic',
+        },
+      ],
+      glossary: [],
+      genre: 'Tiên Hiệp',
+      tone: 'Trang nghiêm',
+      apiKeys: ['KEY_1'],
+    });
+
+    // SC-002: <= 2 API calls for 2 local defects in a 20-paragraph chapter
+    expect(callSpy.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(result.recoveredOmissionCount).toBe(1);
+    expect(result.repairedParagraphIndices).toEqual([11]);
+    expect(result.updatedIssues.every((iss) => iss.repaired === true)).toBe(true);
+
+    const finalParas = result.repairedTranslatedText.split('\n\n');
+    expect(finalParas).toHaveLength(20);
+    // SC-005: every previously clean paragraph stays byte-for-byte identical
+    expect(finalParas[0]).toBe('Chương 2: Thí Luyện');
+    for (let i = 1; i < 5; i++) {
+      expect(finalParas[i]).toBe(cleanTargetParas[i]);
+    }
+    expect(finalParas[5]).toBe('"Rốt cuộc nơi này đã xảy ra chuyện gì?" Lâm Động khẽ hỏi!');
+    for (let i = 6; i < 20; i++) {
+      if (i === 12) continue;
+      expect(finalParas[i]).toBe(cleanTargetParas[i - 1]);
+    }
+  });
+
+  it('Feature 178 (US2): safely removes adjacent duplicate paragraph when addition parity issue is present', async () => {
+    const sourceText = ['第一章', '萧炎进入大厅。', '众人抬头望去。'].join('\n\n');
+    const translatedText = [
+      'Chương 1',
+      'Tiêu Viêm bước vào đại sảnh.',
+      'Tiêu Viêm bước vào đại sảnh.',
+      'Mọi người ngẩng đầu nhìn lên.',
+    ].join('\n\n');
+
+    vi.spyOn(aiProviderStorage, 'hasActiveAICredentials').mockReturnValue(true);
+
+    const result = await repairChapterCriticalIssuesDirect({
+      sourceText,
+      translatedText,
+      issues: [
+        {
+          type: 'addition',
+          severity: 'critical',
+          targetText: 'Tiêu Viêm bước vào đại sảnh.',
+          description: '[Cấu trúc 1-1] Số đoạn/dòng thân bài bị lệch so với bản gốc (3 đoạn so với 2 đoạn gốc).',
+          source: 'deterministic',
+        },
+      ],
+      glossary: [],
+      genre: 'Tiên Hiệp',
+      tone: 'Trang nghiêm',
+      apiKeys: ['KEY_1'],
+    });
+
+    expect(result.removedAdditionCount).toBe(1);
+    expect(result.repairedTranslatedText.split('\n\n')).toEqual([
+      'Chương 1',
+      'Tiêu Viêm bước vào đại sảnh.',
+      'Mọi người ngẩng đầu nhìn lên.',
+    ]);
+    expect(result.updatedIssues[0].repaired).toBe(true);
+  });
+
+  it('Feature 178 review regression: never rewrites or deletes clean paragraph 1 when deterministic [Cấu trúc 1-1] issue carries paragraphIndex: 1, and rethrows ALL_KEYS_EXHAUSTED', async () => {
+    vi.spyOn(aiProviderStorage, 'hasActiveAICredentials').mockReturnValue(true);
+
+    // Case A: deterministic [Cấu trúc 1-1] omission with paragraphIndex: 1
+    const srcOmit = ['第一章', '第一段，他走进山谷。', '“快看！”第二段喊道！', '第三段。'].join('\n\n');
+    const tgtOmit = ['Chương 1', 'Đoạn một giữ nguyên, hắn bước vào sơn cốc.', 'Đoạn ba giữ nguyên.'].join('\n\n');
+    const omitSpy = vi.spyOn(directGeminiClient, 'callGeminiDirect').mockResolvedValue({
+      text: JSON.stringify({ repairedParagraph: '"Mau nhìn!" Đoạn hai vừa khôi phục hét lên!' }),
+      successKeyIndex: 0,
+    });
+
+    const omitRes = await repairChapterCriticalIssuesDirect({
+      sourceText: srcOmit,
+      translatedText: tgtOmit,
+      issues: [
+        {
+          type: 'omission',
+          severity: 'critical',
+          targetText: 'Đoạn một giữ nguyên, hắn bước vào sơn cốc.',
+          description: '[Cấu trúc 1-1] Số đoạn/dòng thân bài bị lệch so với bản gốc (2 đoạn so với 3 đoạn gốc).',
+          paragraphIndex: 1,
+          source: 'deterministic',
+        },
+      ],
+      glossary: [],
+      genre: 'Tiên Hiệp',
+      tone: 'Trang nghiêm',
+      apiKeys: ['KEY_1'],
+    });
+
+    expect(omitRes.repairedParagraphIndices).toEqual([]);
+    expect(omitRes.recoveredOmissionCount).toBe(1);
+    const omitParas = omitRes.repairedTranslatedText.split('\n\n');
+    expect(omitParas[1]).toBe('Đoạn một giữ nguyên, hắn bước vào sơn cốc.');
+    expect(omitParas[2]).toBe('"Mau nhìn!" Đoạn hai vừa khôi phục hét lên!');
+    expect(omitParas).toHaveLength(4);
+    expect(omitSpy).toHaveBeenCalledTimes(1);
+
+    // Case B: deterministic [Cấu trúc 1-1] addition with paragraphIndex: 1 + duplicate at end
+    vi.restoreAllMocks();
+    vi.spyOn(aiProviderStorage, 'hasActiveAICredentials').mockReturnValue(true);
+    const srcAdd = ['第一章', '第一段。', '第二段。'].join('\n\n');
+    const tgtAdd = [
+      'Chương 1',
+      'Đoạn một giữ nguyên.',
+      'Đoạn hai.',
+      'Đoạn hai.',
+    ].join('\n\n');
+    const addSpy = vi.spyOn(directGeminiClient, 'callGeminiDirect');
+
+    const addRes = await repairChapterCriticalIssuesDirect({
+      sourceText: srcAdd,
+      translatedText: tgtAdd,
+      issues: [
+        {
+          type: 'addition',
+          severity: 'critical',
+          targetText: 'Đoạn một giữ nguyên.',
+          description: '[Cấu trúc 1-1] Số đoạn/dòng thân bài bị lệch so với bản gốc (3 đoạn so với 2 đoạn gốc).',
+          paragraphIndex: 1,
+          source: 'deterministic',
+        },
+      ],
+      glossary: [],
+      genre: 'Tiên Hiệp',
+      tone: 'Trang nghiêm',
+      apiKeys: ['KEY_1'],
+    });
+
+    expect(addSpy).not.toHaveBeenCalled();
+    expect(addRes.removedAdditionCount).toBe(1);
+    expect(addRes.repairedTranslatedText.split('\n\n')).toEqual([
+      'Chương 1',
+      'Đoạn một giữ nguyên.',
+      'Đoạn hai.',
+    ]);
+
+    // Case C: ALL_KEYS_EXHAUSTED must propagate instead of being swallowed
+    vi.spyOn(directGeminiClient, 'callGeminiDirect').mockRejectedValue(
+      Object.assign(new Error('Toàn bộ API Key đã hết hạn mức'), { code: 'ALL_KEYS_EXHAUSTED' })
+    );
+    await expect(
+      repairChapterCriticalIssuesDirect({
+        sourceText: srcOmit,
+        translatedText: tgtOmit,
+        issues: [
+          {
+            type: 'omission',
+            severity: 'critical',
+            targetText: 'Đoạn một giữ nguyên.',
+            description: '[Cấu trúc 1-1] Số đoạn/dòng thân bài bị lệch so với bản gốc (2 đoạn so với 3 đoạn gốc).',
+            paragraphIndex: 1,
+            source: 'deterministic',
+          },
+        ],
+        glossary: [],
+        genre: 'Tiên Hiệp',
+        tone: 'Trang nghiêm',
+        apiKeys: ['KEY_1'],
+      })
+    ).rejects.toThrow('hết hạn mức');
   });
 });

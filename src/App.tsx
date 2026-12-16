@@ -84,7 +84,7 @@ function AppShell() {
 
   const handleOpenChapterFromHakoChecker = useCallback(async (
     chapterId: string,
-    options?: { snippet?: string; issueId?: string }
+    options?: { snippet?: string; issueId?: string; paragraphIndex?: number }
   ) => {
     try {
       const chapter = await getChapterFromDB(chapterId);
@@ -92,11 +92,14 @@ function AppShell() {
         showToast({ message: 'Không tìm thấy dữ liệu chương!', type: 'error' });
         return;
       }
-      if (options?.snippet) {
+      if (options?.snippet || typeof options?.paragraphIndex === 'number') {
         setPendingHighlightIntent({
           chapterId,
-          snippet: options.snippet,
-          issueId: options.issueId,
+          ...(options?.snippet ? { snippet: options.snippet } : {}),
+          ...(typeof options?.paragraphIndex === 'number'
+            ? { paragraphIndex: options.paragraphIndex }
+            : {}),
+          issueId: options?.issueId,
           timestamp: Date.now(),
         });
       } else {

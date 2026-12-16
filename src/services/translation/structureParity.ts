@@ -86,7 +86,7 @@ export function splitParagraphsPreservingOrder(text: string): string[] {
     .filter(Boolean);
 }
 
-function splitTitleAndBodyParagraphs(paragraphs: string[]): {
+export function splitTitleAndBodyParagraphs(paragraphs: string[]): {
   hasTitle: boolean;
   title?: string;
   body: string[];

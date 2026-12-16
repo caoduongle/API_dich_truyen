@@ -1,4 +1,4 @@
-import { Chapter, GlossaryItem, PendingGlossaryItem, ChapterMetadata, StoryProject } from '../types';
+import { Chapter, ChapterReviewEntry, GlossaryItem, PendingGlossaryItem, ChapterMetadata, StoryProject } from '../types';
 
 export type SyncStateStatus = 'idle' | 'syncing' | 'success' | 'error' | 'conflict' | 'offline';
 
@@ -128,6 +128,7 @@ export interface BundleProjectData {
   translationQueueState?: StoryProject['translationQueueState'];
   glossaryScanQueueState?: StoryProject['glossaryScanQueueState'];
   ignoredDuplicatePairs?: string[];
+  reviewQueue?: ChapterReviewEntry[];
 }
 
 export interface BundleChapterData extends Chapter {

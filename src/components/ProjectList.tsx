@@ -2,6 +2,7 @@ import React, { useState, useRef, useMemo } from 'react';
 import { StoryProject, Chapter } from '../types';
 import { getChapterFromDB } from '../services/db';
 import { mergeImportedGlossaryForProject } from '../services/glossaryIO';
+import { sanitizeReviewQueue } from '../services/translation/defectClassifier';
 import { useNotifications } from './NotificationSystem';
 import { triggerDownload } from '../utils/download';
 import { useEpubExport } from '../hooks/useEpubExport';
@@ -142,7 +143,15 @@ export default function ProjectList({
         translatedLines: c.translatedLines || [],
         status: c.status || 'not_started',
         createdAt: c.createdAt || new Date().toISOString(),
+        updatedAt: c.updatedAt || c.createdAt || new Date().toISOString(),
+        ...(Array.isArray(c.qaIssues) ? { qaIssues: c.qaIssues } : {}),
       }));
+
+      const validImportedIds = new Set(importedChapters.map((c) => c.id));
+      const sanitizedReviewQueue =
+        data.reviewQueue !== undefined
+          ? sanitizeReviewQueue(data.reviewQueue, validImportedIds)
+          : undefined;
 
       const newProjPayload = {
         title: data.title,
@@ -153,6 +162,7 @@ export default function ProjectList({
         chapters: importedChapters,
         glossary: data.glossary || [],
         pendingGlossary: data.pendingGlossary || [],
+        ...(sanitizedReviewQueue !== undefined ? { reviewQueue: sanitizedReviewQueue } : {}),
       };
 
       onCreateProject(newProjPayload);

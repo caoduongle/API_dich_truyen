@@ -171,6 +171,44 @@ export interface StoryProject {
         lastScanRange?: { start: number; end: number } | null;
     };
     ignoredDuplicatePairs?: string[];
+    /** Danh sách chương cần rà soát bền vững (additive, Feature 178) */
+    reviewQueue?: ChapterReviewEntry[];
+}
+
+export type ChapterDefectSeverity = 'severe' | 'local' | 'clean';
+
+export type ChapterReviewStatus =
+    | 'pending_auto_repair'
+    | 'needs_human_review'
+    | 'severe_retranslate';
+
+export type ReviewDefectType =
+    | QaIssueType
+    | 'partial_fallback'
+    | 'empty_output'
+    | 'execution_error';
+
+export interface DefectTypeCount {
+    type: ReviewDefectType;
+    count: number;
+    label: string;
+}
+
+export interface ChapterReviewEntry {
+    chapterId: string;
+    chapterTitle: string;
+    severity: 'severe' | 'local';
+    status: ChapterReviewStatus;
+    defectSummary: string;
+    defectCounts: DefectTypeCount[];
+    affectedParagraphIndices: number[];
+    firstTargetSnippet?: string;
+    unresolvedCriticalCount: number;
+    detectedAt: string;
+    updatedAt: string;
+    contentFingerprint: string;
+    autoRepairAttempts: number;
+    lastFailureReason?: string;
 }
 
 // ---- API Request/Response types ----

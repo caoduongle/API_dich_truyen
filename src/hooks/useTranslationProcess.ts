@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { StoryProject, Chapter, ChapterMetadata, GlossaryItem, PendingGlossaryItem } from '../types';
+import { StoryProject, Chapter, ChapterMetadata, ChapterReviewEntry, GlossaryItem, PendingGlossaryItem } from '../types';
 import { getChapterFromDB } from '../services/db';
 import { LogEntry } from './useAutoTranslationQueue';
+import type { ActiveQueuePhase } from './useChapterReviewQueue';
 import { triggerDownload } from '../utils/download';
 import { useNotifications } from '../context/NotificationContext';
 import { isHanEquivalent } from '../lib/sinoNormalize';
@@ -9,6 +10,11 @@ import {
   executeSingleChapterTranslation,
   SingleChapterResult,
 } from '../services/chapterTranslationService';
+import {
+  classifyChapterDefect,
+  removeReviewEntries,
+  upsertReviewEntry,
+} from '../services/translation/defectClassifier';
 import {
   buildChapterContinuityContext,
   resolvePreviousChapterId,
@@ -49,6 +55,12 @@ export interface UseTranslationProcessProps {
   enableAiQaCritique: boolean;
   enableSegmentTranslation: boolean;
   enableAutoTargetedRepair?: boolean;
+  autoReviewAfterBatch?: boolean;
+  activeQueuePhaseRef?: React.MutableRefObject<ActiveQueuePhase>;
+  onRunPostBatchAutoReview?: (
+    targetChapterIds?: string[],
+    latestProjectSnapshot?: StoryProject
+  ) => Promise<void>;
 }
 
 export function useTranslationProcess({
@@ -72,6 +84,9 @@ export function useTranslationProcess({
   enableAiQaCritique,
   enableSegmentTranslation,
   enableAutoTargetedRepair = false,
+  autoReviewAfterBatch = true,
+  activeQueuePhaseRef,
+  onRunPostBatchAutoReview,
 }: UseTranslationProcessProps) {
   const { showToast } = useNotifications();
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
@@ -97,6 +112,8 @@ export function useTranslationProcess({
     enableAiQaCritique,
     enableSegmentTranslation,
     enableAutoTargetedRepair,
+    autoReviewAfterBatch,
+    onRunPostBatchAutoReview,
   });
 
   useEffect(() => {
@@ -139,8 +156,10 @@ export function useTranslationProcess({
       enableAiQaCritique,
       enableSegmentTranslation,
       enableAutoTargetedRepair,
+      autoReviewAfterBatch,
+      onRunPostBatchAutoReview,
     };
-  }, [apiKeys, selectedModel, polishCycles, autoTranslateMode, additionalInstructions, isExtractionDuringTranslationEnabled, skipFailedChapters, enableAiQaCritique, enableSegmentTranslation, enableAutoTargetedRepair]);
+  }, [apiKeys, selectedModel, polishCycles, autoTranslateMode, additionalInstructions, isExtractionDuringTranslationEnabled, skipFailedChapters, enableAiQaCritique, enableSegmentTranslation, enableAutoTargetedRepair, autoReviewAfterBatch, onRunPostBatchAutoReview]);
 
   const triggerExportDownload = useCallback(async () => {
     addLog("ĐANG TIẾN HÀNH XUẤT SAO LƯU DỰ ÁN DẠNG CẤU TRÚC (.JSON) VỀ MÁY...", "warn");
@@ -245,6 +264,13 @@ export function useTranslationProcess({
 
   // ── VÒNG LẶP DỊCH CHÍNH (batch mode) ──
   const runTranslationLoop = useCallback(async (queue: ChapterMetadata[], startIndex: number, initialFailedIds?: string[]) => {
+    if (activeQueuePhaseRef?.current === 'reviewing') {
+      addLog('Đang chạy rà soát & sửa đoạn, vui lòng đợi hoàn tất trước khi dịch lô mới.', 'warn');
+      return;
+    }
+    if (activeQueuePhaseRef) {
+      activeQueuePhaseRef.current = 'translating';
+    }
     setIsProcessing(true);
     isPauseRequestedRef.current = false;
 
@@ -254,8 +280,14 @@ export function useTranslationProcess({
     let accumulatedFailedIds: string[] = hasExplicitInitialFailedIds
       ? [...initialFailedIds]
       : [...(projectRef.current?.translationQueueState?.failedIds || [])];
+    let accumulatedReviewQueue: ChapterReviewEntry[] = [
+      ...(projectRef.current?.reviewQueue || []),
+    ];
+    let latestUpdatedProject: StoryProject = projectRef.current;
+    const newlyFlaggedLocalIdsSet = new Set<string>();
 
     let i = startIndex;
+    try {
     while (i < queue.length) {
       if (isPauseRequestedRef.current) break;
 
@@ -407,6 +439,7 @@ export function useTranslationProcess({
       const batchFailedIds: string[] = [];
       const batchCompletedChapterIds: string[] = [];
       const batchResolvedCleanIds: string[] = [];
+      const batchReviewUpserts: ChapterReviewEntry[] = [];
       let batchSuccessCount = 0;
       let batchOverloadCount = 0;
       let allKeysExhausted = false;
@@ -414,6 +447,39 @@ export function useTranslationProcess({
       let hasTransientRpmExhausted = false;
       let hasAbort = false;
       let lastSuccessKeyIndex = currentApiKeyIndexRef.current;
+
+      const buildFallbackEntry = (
+        chapterId: string,
+        severity: 'severe' | 'local',
+        summary: string,
+        unresolvedCount: number,
+        errorReason?: string
+      ): ChapterReviewEntry => {
+        const chapTitle = batch.find(b => b.id === chapterId)?.title || chapterId;
+        const existingEntry = (projectRef.current?.reviewQueue || []).find(e => e.chapterId === chapterId);
+        const nowIso = new Date().toISOString();
+        return {
+          chapterId,
+          chapterTitle: chapTitle,
+          severity,
+          status: severity === 'severe' ? 'severe_retranslate' : 'pending_auto_repair',
+          defectSummary: summary,
+          defectCounts: [
+            {
+              type: severity === 'severe' ? 'execution_error' : 'other',
+              count: Math.max(1, unresolvedCount),
+              label: summary,
+            },
+          ],
+          affectedParagraphIndices: [],
+          unresolvedCriticalCount: Math.max(1, unresolvedCount),
+          detectedAt: existingEntry?.detectedAt || nowIso,
+          updatedAt: nowIso,
+          contentFingerprint: existingEntry?.contentFingerprint || '',
+          autoRepairAttempts: existingEntry?.autoRepairAttempts || 0,
+          ...(errorReason ? { lastFailureReason: errorReason } : {}),
+        };
+      };
 
       for (const br of batchResults) {
         if ('result' in br) {
@@ -437,18 +503,54 @@ export function useTranslationProcess({
 
             const hasRemainingDefect =
               (r.unresolvedCriticalCount ?? 0) > 0 || Boolean(r.hasPartialFallback);
-            if (hasRemainingDefect) {
+            const resolvedSeverity =
+              r.defectSeverity ||
+              (hasRemainingDefect
+                ? r.updatedChapter
+                  ? classifyChapterDefect({
+                      sourceText: r.updatedChapter.sourceText,
+                      translatedText: r.updatedChapter.polishedTranslation || r.updatedChapter.rawTranslation,
+                      qaIssues: r.updatedChapter.qaIssues,
+                      isPartialFallback: Boolean(r.hasPartialFallback),
+                      chapterStatus: r.updatedChapter.status,
+                    }).severity
+                  : 'local'
+                : 'clean');
+
+            if (resolvedSeverity === 'severe') {
               batchFailedIds.push(r.chapterId);
               const chapTitle = batch.find(b => b.id === r.chapterId)?.title || r.chapterId;
               const reasonText =
+                r.reviewEntry?.defectSummary ||
                 r.unresolvedIssueSummary ||
-                (r.hasPartialFallback ? 'còn đoạn dùng phiên âm dự phòng' : `${r.unresolvedCriticalCount} lỗi nghiêm trọng`);
-              addLog(`[Cần rà soát lại] Chương "${chapTitle}" vẫn còn tồn đọng (${reasonText}).`, 'warn');
+                'bản dịch hỏng nghiêm trọng cần dịch lại toàn chương';
+              batchReviewUpserts.push(
+                r.reviewEntry ||
+                  buildFallbackEntry(r.chapterId, 'severe', reasonText, r.unresolvedCriticalCount ?? 1, reasonText)
+              );
+              addLog(`[Lỗi nghiêm trọng - Cần dịch lại] Chương "${chapTitle}": ${reasonText}.`, 'error');
+            } else if (resolvedSeverity === 'local') {
+              const chapTitle = batch.find(b => b.id === r.chapterId)?.title || r.chapterId;
+              const reasonText =
+                r.reviewEntry?.defectSummary ||
+                r.unresolvedIssueSummary ||
+                (r.hasPartialFallback ? 'còn đoạn dùng phiên âm dự phòng' : `${r.unresolvedCriticalCount} lỗi cục bộ`);
+              batchReviewUpserts.push(
+                r.reviewEntry ||
+                  buildFallbackEntry(r.chapterId, 'local', reasonText, r.unresolvedCriticalCount ?? 1)
+              );
+              newlyFlaggedLocalIdsSet.add(r.chapterId);
+              addLog(`[Cần rà soát - Sửa đoạn] Chương "${chapTitle}" còn lỗi cục bộ (${reasonText}).`, 'warn');
             } else {
+              newlyFlaggedLocalIdsSet.delete(r.chapterId);
               batchResolvedCleanIds.push(r.chapterId);
             }
           } else {
             batchFailedIds.push(r.chapterId);
+            batchReviewUpserts.push(
+              r.reviewEntry ||
+                buildFallbackEntry(r.chapterId, 'severe', 'Không thể hoàn tất dịch chương', 1, 'Dịch chương thất bại')
+            );
           }
         } else {
           // Error case
@@ -484,6 +586,9 @@ export function useTranslationProcess({
               hasDailyQuotaExhausted = true;
             }
             batchFailedIds.push(chapterId);
+            batchReviewUpserts.push(
+              buildFallbackEntry(chapterId, 'severe', 'Dừng do hết hạn mức / nghẽn API', 1, errMsg)
+            );
             addLog(`Dừng tiến trình tại chương "${chapTitle}" do toàn bộ API Key không thể hồi phục trong khung chờ an toàn (${errMsg}).`, 'error');
             continue;
           }
@@ -499,10 +604,19 @@ export function useTranslationProcess({
           if (paramsRef.current.skipFailedChapters) {
             addLog(`Bỏ qua chương "${chapTitle}" lỗi và tiếp tục...`, 'warn');
             batchFailedIds.push(chapterId);
+            batchReviewUpserts.push(
+              buildFallbackEntry(chapterId, 'severe', isOverload ? 'Model quá tải tạm thời' : 'Lỗi xử lý chương', 1, errMsg)
+            );
           } else {
             // Không skip → dừng toàn bộ
             batchFailedIds.push(chapterId);
+            batchReviewUpserts.push(
+              buildFallbackEntry(chapterId, 'severe', 'Lỗi xử lý chương', 1, errMsg)
+            );
             setIsProcessing(false);
+            if (activeQueuePhaseRef) {
+              activeQueuePhaseRef.current = 'idle';
+            }
             return;
           }
         }
@@ -566,13 +680,23 @@ export function useTranslationProcess({
         failedIds: allFailedIds
       };
 
-      onUpdateProject({
+      let nextReviewQueue = removeReviewEntries(accumulatedReviewQueue, resolvedCleanSet);
+      for (const entry of batchReviewUpserts) {
+        nextReviewQueue = upsertReviewEntry(nextReviewQueue, entry, entry.chapterId);
+      }
+      accumulatedReviewQueue = nextReviewQueue;
+
+      const nextProjectSnapshot: StoryProject = {
         ...freshProj,
         chapters: updatedChapters,
         glossary: mergedGlossary,
         pendingGlossary: mergedPending,
-        translationQueueState: nextQueueState
-      });
+        translationQueueState: nextQueueState,
+        reviewQueue: nextReviewQueue,
+      };
+      latestUpdatedProject = nextProjectSnapshot;
+      projectRef.current = nextProjectSnapshot;
+      onUpdateProject(nextProjectSnapshot);
 
       setProcessedCount((prev) => prev + batchSize);
 
@@ -609,22 +733,50 @@ export function useTranslationProcess({
     }
 
     setIsProcessing(false);
+    if (activeQueuePhaseRef && activeQueuePhaseRef.current === 'translating') {
+      activeQueuePhaseRef.current = 'idle';
+    }
 
     if (isPauseRequestedRef.current) {
       isPauseRequestedRef.current = false;
       addLog("Đã tạm dừng tiến trình dịch tự động an toàn.", "warn");
     } else if (i >= queue.length) {
+      const localCount = accumulatedReviewQueue.filter(e => e.severity === 'local').length;
       if (accumulatedFailedIds.length > 0) {
-        addLog(`TẤT CẢ CHƯƠNG TRONG HÀNG ĐỢI ĐÃ ĐƯỢC XỬ LÝ (Có ${accumulatedFailedIds.length} chương lỗi).`, "warn");
+        addLog(`TẤT CẢ CHƯƠNG TRONG HÀNG ĐỢI ĐÃ ĐƯỢC XỬ LÝ (Có ${accumulatedFailedIds.length} chương lỗi nghiêm trọng cần dịch lại).`, "warn");
+      } else if (localCount > 0) {
+        addLog(`TẤT CẢ CHƯƠNG TRONG HÀNG ĐỢI ĐÃ ĐƯỢC XỬ LÝ (Có ${localCount} chương cần rà soát/sửa đoạn).`, "warn");
       } else {
         addLog("TẤT CẢ CHƯƠNG TRONG HÀNG ĐỢI ĐÃ ĐƯỢC BIÊN DỊCH THÀNH CÔNG!", "success");
       }
       setCurrentChapterIndex(-1);
+
+      const postBatchLocalIds = Array.from(newlyFlaggedLocalIdsSet);
+      if (
+        paramsRef.current.autoReviewAfterBatch &&
+        postBatchLocalIds.length > 0 &&
+        paramsRef.current.onRunPostBatchAutoReview
+      ) {
+        await paramsRef.current.onRunPostBatchAutoReview(postBatchLocalIds, latestUpdatedProject);
+      }
+
       triggerExportDownload();
     }
-  }, [currentApiKeyIndexRef, onUpdateProject, triggerExportDownload, addLog, setAutoDiscoveredBatch, translateSingleChapter, concurrency]);
+    } finally {
+      setIsProcessing(false);
+      if (activeQueuePhaseRef && activeQueuePhaseRef.current === 'translating') {
+        activeQueuePhaseRef.current = 'idle';
+      }
+    }
+  }, [activeQueuePhaseRef, currentApiKeyIndexRef, onUpdateProject, triggerExportDownload, addLog, setAutoDiscoveredBatch, translateSingleChapter, concurrency]);
 
   const handleToggleProcessing = useCallback(async () => {
+    if (!isProcessing && activeQueuePhaseRef?.current === 'reviewing') {
+      const msg = "Đang chạy tự động rà soát & sửa đoạn. Vui lòng dừng hoặc đợi rà soát hoàn tất trước khi dịch mới.";
+      showToast({ message: msg, type: 'warning' });
+      addLog(msg, "warn");
+      return;
+    }
     if (isProcessing) {
       isPauseRequestedRef.current = true;
       addLog("Đang yêu cầu tạm dừng tiến trình dịch... Vui lòng chờ kết thúc chương hiện tại.", "warn");
@@ -710,6 +862,13 @@ export function useTranslationProcess({
   }, [triggerExportDownload, addLog]);
 
   const handleResetQueue = useCallback(() => {
+    if (activeQueuePhaseRef?.current === 'reviewing') {
+      addLog("Đang chạy rà soát & sửa đoạn, vui lòng dừng rà soát trước khi đặt lại hàng đợi.", "warn");
+      return;
+    }
+    if (activeQueuePhaseRef && activeQueuePhaseRef.current === 'translating') {
+      activeQueuePhaseRef.current = 'idle';
+    }
     setIsProcessing(false);
     isPauseRequestedRef.current = false;
     setCurrentChapterIndex(-1);
@@ -753,7 +912,15 @@ export function useTranslationProcess({
   }, [isProcessing, processedCount, remainingChapters, processStartTime, chaptersQueue.length]);
 
   const handleRetryFailedChapters = useCallback(() => {
-    const failedIds = projectRef.current.translationQueueState?.failedIds || [];
+    if (activeQueuePhaseRef?.current === 'reviewing') {
+      addLog("Đang chạy rà soát & sửa đoạn, vui lòng đợi hoàn tất trước khi dịch lại chương nghiêm trọng.", "warn");
+      return;
+    }
+    const queueFailedIds = projectRef.current.translationQueueState?.failedIds || [];
+    const severeReviewIds = (projectRef.current.reviewQueue || [])
+      .filter((e) => e.severity === 'severe')
+      .map((e) => e.chapterId);
+    const failedIds = Array.from(new Set([...queueFailedIds, ...severeReviewIds]));
     if (failedIds.length === 0) return;
 
     const chaps = projectRef.current.chapters || [];

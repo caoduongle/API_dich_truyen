@@ -23,7 +23,7 @@ const MemoHakoCheckerWorkspace = React.memo(HakoCheckerWorkspace);
 
 const EMPTY_PENDING_GLOSSARY: never[] = [];
 
-import type { HighlightIntent } from '../../types/audit';
+import type { HighlightIntent, OpenInTranslatorOptions } from '../../types/audit';
 
 export interface TabContentProps {
   activeTab: 'translate' | 'auto-translate' | 'glossary' | 'history' | 'projects' | 'hako-checker';
@@ -38,7 +38,7 @@ export interface TabContentProps {
   onClearLoadedChapter: () => void;
   onAutoTranslateProcessingChange: (processing: boolean) => void;
   onGoToTranslate: (chapter?: Chapter) => void;
-  onOpenChapterFromHakoChecker: (chapterId: string, options?: { snippet?: string; issueId?: string }) => void;
+  onOpenChapterFromHakoChecker: (chapterId: string, options?: OpenInTranslatorOptions) => void;
 }
 
 export function TabContent({
@@ -85,6 +85,8 @@ export function TabContent({
     enableAiQaCritique,
     enableSegmentTranslation,
     enableAutoTargetedRepair,
+    autoReviewAfterBatch,
+    autoReviewMaxRounds,
   } = useAIConfigContext();
 
   const handleSelectProjectAndSwitch = (id: string) => {
@@ -154,6 +156,9 @@ export function TabContent({
                     enableAiQaCritique={enableAiQaCritique}
                     enableSegmentTranslation={enableSegmentTranslation}
                     enableAutoTargetedRepair={enableAutoTargetedRepair}
+                    autoReviewAfterBatch={autoReviewAfterBatch}
+                    autoReviewMaxRounds={autoReviewMaxRounds}
+                    onOpenInTranslator={onOpenChapterFromHakoChecker}
                   />
                 </ErrorBoundary>
               )}

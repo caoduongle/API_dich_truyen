@@ -16,6 +16,13 @@ import {
   mergeAndDeduplicateQaIssues,
 } from '../services/translation/translationValidation';
 import { repairChapterCriticalIssuesDirect } from '../services/translation/targetedRepair';
+import { analyzeStructureParity } from '../services/translation/structureParity';
+import {
+  buildChapterReviewEntry,
+  classifyChapterDefect,
+  removeReviewEntries,
+  upsertReviewEntry,
+} from '../services/translation/defectClassifier';
 import {
   translateRawDirect,
   polishTranslationDirect,
@@ -970,6 +977,47 @@ export function useWorkspaceState({
         } catch (dbErr) {
           console.error("Lỗi khi lưu bản sửa mục tiêu vào IndexedDB:", dbErr);
         }
+
+        const detIssues = runDeterministicTranslationChecks({
+          sourceText,
+          translatedText: repairRes.repairedTranslatedText,
+          glossary: activeProject.glossary,
+          includeStructureParity: true,
+        });
+        const mergedForReview = mergeAndDeduplicateQaIssues({
+          deterministicIssues: detIssues,
+          aiIssues: repairRes.updatedIssues.filter((i) => !i.repaired),
+          translatedText: repairRes.repairedTranslatedText,
+        });
+        const classification = classifyChapterDefect({
+          sourceText,
+          translatedText: repairRes.repairedTranslatedText,
+          qaIssues: mergedForReview,
+        });
+        const prevEntry = (activeProject.reviewQueue || []).find((e) => e.chapterId === currentChapterId);
+        const reviewEntry = buildChapterReviewEntry({
+          chapterId: currentChapterId,
+          chapterTitle: chapterTitle || currentChapterId,
+          sourceText,
+          translatedText: repairRes.repairedTranslatedText,
+          classification,
+          previousEntry: prevEntry,
+        });
+        if (activeProject.reviewQueue !== undefined || reviewEntry !== null) {
+          const nextReviewQueue = upsertReviewEntry(activeProject.reviewQueue, reviewEntry, currentChapterId);
+          const nextQueueState =
+            classification.severity === 'clean' && activeProject.translationQueueState?.failedIds?.includes(currentChapterId)
+              ? {
+                  ...activeProject.translationQueueState,
+                  failedIds: activeProject.translationQueueState.failedIds.filter((id) => id !== currentChapterId),
+                }
+              : activeProject.translationQueueState;
+          onUpdateProject({
+            ...activeProject,
+            reviewQueue: nextReviewQueue,
+            ...(nextQueueState ? { translationQueueState: nextQueueState } : {}),
+          });
+        }
       }
 
       if (repairRes.repairedParagraphIndices.length > 0) {
@@ -1068,6 +1116,47 @@ export function useWorkspaceState({
         handleRawTranslationChange(newText);
       }
 
+      if (currentChapterId && activeProject.reviewQueue?.some((e) => e.chapterId === currentChapterId)) {
+        const nextPolished = isPolishedStage ? newText : polishedTranslation;
+        const nextRaw = isPolishedStage ? rawTranslation : newText;
+        const effectiveText = nextPolished.trim() ? nextPolished : nextRaw;
+        const detIssues = runDeterministicTranslationChecks({
+          sourceText,
+          translatedText: effectiveText,
+          glossary: activeProject.glossary,
+          includeStructureParity: true,
+        });
+        const classification = classifyChapterDefect({
+          sourceText,
+          translatedText: effectiveText,
+          qaIssues: detIssues,
+        });
+        const prevEntry = activeProject.reviewQueue.find((e) => e.chapterId === currentChapterId);
+        const reviewEntry = buildChapterReviewEntry({
+          chapterId: currentChapterId,
+          chapterTitle: chapterTitle || currentChapterId,
+          sourceText,
+          translatedText: effectiveText,
+          classification,
+          previousEntry: prevEntry,
+        });
+        const nextQueueState =
+          classification.severity === 'clean' &&
+          activeProject.translationQueueState?.failedIds?.includes(currentChapterId)
+            ? {
+                ...activeProject.translationQueueState,
+                failedIds: activeProject.translationQueueState.failedIds.filter(
+                  (id) => id !== currentChapterId
+                ),
+              }
+            : activeProject.translationQueueState;
+        onUpdateProject({
+          ...activeProject,
+          reviewQueue: upsertReviewEntry(activeProject.reviewQueue, reviewEntry, currentChapterId),
+          ...(nextQueueState ? { translationQueueState: nextQueueState } : {}),
+        });
+      }
+
       showToast({
         message: 'Đã áp dụng sửa lỗi thành công.',
         type: 'success',
@@ -1077,8 +1166,13 @@ export function useWorkspaceState({
     },
     [
       activeStage,
+      activeProject,
+      chapterTitle,
+      currentChapterId,
+      onUpdateProject,
       polishedTranslation,
       rawTranslation,
+      sourceText,
       handlePolishedTranslationChange,
       handleRawTranslationChange,
       showToast,
@@ -1086,6 +1180,36 @@ export function useWorkspaceState({
   );
 
   const handleSaveChapter = () => {
+    const effectiveTrans = polishedTranslation.trim() ? polishedTranslation : rawTranslation;
+    const detIssues =
+      sourceText.trim() && effectiveTrans.trim()
+        ? runDeterministicTranslationChecks({
+            sourceText,
+            translatedText: effectiveTrans,
+            glossary: activeProject.glossary,
+            includeStructureParity: true,
+          })
+        : [];
+    const parityDelta =
+      sourceText.trim() && effectiveTrans.trim()
+        ? analyzeStructureParity(sourceText, effectiveTrans).paragraphCountDelta
+        : 0;
+    const hasDetRawLeak = detIssues.some((i) => i.type === 'raw_leak');
+    const remainingAiIssues = qaIssues.filter((iss) => {
+      if (!iss || iss.source !== 'ai_critique' || iss.repaired) return false;
+      const targetSnippet = iss.targetText?.trim();
+      if (targetSnippet && !effectiveTrans.includes(targetSnippet)) return false;
+      if ((iss.type === 'omission' || iss.type === 'addition') && parityDelta === 0) return false;
+      if (iss.type === 'raw_leak' && !hasDetRawLeak) return false;
+      return true;
+    });
+    const mergedQaIssues = mergeAndDeduplicateQaIssues({
+      deterministicIssues: detIssues,
+      aiIssues: remainingAiIssues,
+      translatedText: effectiveTrans,
+    });
+    setQaIssues(mergedQaIssues);
+
     const result = saveOrUpdateChapter({
       currentChapterId,
       activeProject,
@@ -1093,7 +1217,7 @@ export function useWorkspaceState({
       chapterTitle,
       rawTranslation,
       polishedTranslation,
-      qaIssues,
+      qaIssues: mergedQaIssues,
     });
 
     if (!result) {
@@ -1101,15 +1225,55 @@ export function useWorkspaceState({
       return;
     }
 
+    const classification = classifyChapterDefect({
+      sourceText,
+      translatedText: effectiveTrans,
+      qaIssues: mergedQaIssues,
+      chapterStatus: result.savedChapter.status,
+    });
+    const prevEntry = (result.updatedProject.reviewQueue || []).find(
+      (e) => e.chapterId === result.savedChapter.id
+    );
+    const nextEntry = buildChapterReviewEntry({
+      chapterId: result.savedChapter.id,
+      chapterTitle: result.savedChapter.title,
+      sourceText,
+      translatedText: effectiveTrans,
+      classification,
+      previousEntry: prevEntry,
+    });
+
+    const syncedReviewQueue = nextEntry
+      ? upsertReviewEntry(result.updatedProject.reviewQueue, nextEntry, result.savedChapter.id)
+      : removeReviewEntries(result.updatedProject.reviewQueue, [result.savedChapter.id]);
+    const syncedQueueState =
+      classification.severity === 'clean' &&
+      result.updatedProject.translationQueueState?.failedIds?.includes(result.savedChapter.id)
+        ? {
+            ...result.updatedProject.translationQueueState,
+            failedIds: result.updatedProject.translationQueueState.failedIds.filter(
+              (id) => id !== result.savedChapter.id
+            ),
+          }
+        : result.updatedProject.translationQueueState;
+
+    const syncedProject: StoryProject = {
+      ...result.updatedProject,
+      ...(result.updatedProject.reviewQueue !== undefined || nextEntry !== null
+        ? { reviewQueue: syncedReviewQueue }
+        : {}),
+      ...(syncedQueueState ? { translationQueueState: syncedQueueState } : {}),
+    };
+
     if (result.isUpdate) {
-      onUpdateProject(result.updatedProject);
+      onUpdateProject(syncedProject);
       showToast({
         message: `Đã cập nhật thành công chương: "${result.savedChapter.title}"`,
         type: 'success',
       });
     } else {
       setCurrentChapterId(result.savedChapter.id);
-      onUpdateProject(result.updatedProject);
+      onUpdateProject(syncedProject);
       showToast({
         message: `Đã lưu trữ thành công chương: "${result.savedChapter.title}" vào bộ nhớ lưu trữ lịch sử dịch.`,
         type: 'success',

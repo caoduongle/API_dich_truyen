@@ -80,6 +80,96 @@ export function findSnippetLocationInText(
   return null;
 }
 
+export function findParagraphLocationInText(
+  fullText: string,
+  paragraphIndex: number
+): TextareaMatchLocation | null {
+  if (!fullText || !Number.isInteger(paragraphIndex) || paragraphIndex < 0) {
+    return null;
+  }
+
+  const lineRe = /[^\r\n]+/g;
+  let match: RegExpExecArray | null;
+  let currentIdx = 0;
+
+  while ((match = lineRe.exec(fullText)) !== null) {
+    const raw = match[0];
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    if (currentIdx === paragraphIndex) {
+      const leadingWs = raw.indexOf(trimmed);
+      const start = match.index + leadingWs;
+      return { start, end: start + trimmed.length };
+    }
+    currentIdx++;
+  }
+
+  // Nếu thiếu đoạn ở cuối văn bản, trỏ tới đoạn cuối cùng hiện có để người dùng xem ngay vị trí hụt
+  if (currentIdx > 0 && paragraphIndex >= currentIdx) {
+    return findParagraphLocationInText(fullText, currentIdx - 1);
+  }
+
+  return null;
+}
+
+function applySelectionAndScroll(
+  textareaEl: HTMLTextAreaElement,
+  start: number,
+  end: number
+): void {
+  try {
+    textareaEl.focus();
+    textareaEl.setSelectionRange(start, end);
+  } catch {
+    // Tránh ngoại lệ nếu textarea bị ẩn hoặc không thể focus trong môi trường DOM đặc biệt
+  }
+
+  const textBefore = textareaEl.value.slice(0, start);
+  const lineCount = textBefore.split('\n').length - 1;
+
+  let lineHeight = 21;
+  if (typeof window !== 'undefined' && window.getComputedStyle) {
+    try {
+      const computed = window.getComputedStyle(textareaEl);
+      const parsedLineHeight = parseFloat(computed.lineHeight);
+      if (!isNaN(parsedLineHeight) && parsedLineHeight > 0) {
+        lineHeight = parsedLineHeight;
+      } else {
+        const parsedFontSize = parseFloat(computed.fontSize);
+        if (!isNaN(parsedFontSize) && parsedFontSize > 0) {
+          lineHeight = parsedFontSize * 1.5;
+        }
+      }
+    } catch {
+      // Giữ nguyên lineHeight mặc định nếu getComputedStyle gặp lỗi
+    }
+  }
+
+  const bufferLines = 2;
+  textareaEl.scrollTop = Math.max(0, (lineCount - bufferLines) * lineHeight);
+}
+
+/**
+ * Định vị đoạn văn bản theo chỉ số đoạn (0-based) khi không có snippet trích dẫn.
+ */
+export function scrollAndSelectParagraphInTextarea(
+  textareaEl: HTMLTextAreaElement | null | undefined,
+  paragraphIndex: number | undefined
+): boolean {
+  if (!textareaEl || typeof paragraphIndex !== 'number' || !Number.isInteger(paragraphIndex) || paragraphIndex < 0) {
+    return false;
+  }
+
+  const match = findParagraphLocationInText(textareaEl.value, paragraphIndex);
+  if (!match) {
+    return false;
+  }
+
+  applySelectionAndScroll(textareaEl, match.start, match.end);
+  return true;
+}
+
 /**
  * Định vị đoạn văn bản trong textarea, cuộn mượt và bôi chọn đoạn khớp.
  *
@@ -100,43 +190,6 @@ export function scrollAndSelectInTextarea(
     return false;
   }
 
-  const { start, end } = match;
-
-  // 1. Focus và bôi chọn đoạn văn bản khớp
-  try {
-    textareaEl.focus();
-    textareaEl.setSelectionRange(start, end);
-  } catch {
-    // Tránh ngoại lệ nếu textarea bị ẩn hoặc không thể focus trong môi trường DOM đặc biệt
-  }
-
-  // 2. Tính toán vị trí cuộn: đếm số dòng trước vị trí start
-  const textBefore = textareaEl.value.slice(0, start);
-  const lineCount = textBefore.split('\n').length - 1;
-
-  // 3. Đọc line-height thực tế từ computed style, fallback an toàn nếu không đọc được
-  let lineHeight = 21; // Giá trị fallback hợp lý mặc định
-  if (typeof window !== 'undefined' && window.getComputedStyle) {
-    try {
-      const computed = window.getComputedStyle(textareaEl);
-      const parsedLineHeight = parseFloat(computed.lineHeight);
-      if (!isNaN(parsedLineHeight) && parsedLineHeight > 0) {
-        lineHeight = parsedLineHeight;
-      } else {
-        const parsedFontSize = parseFloat(computed.fontSize);
-        if (!isNaN(parsedFontSize) && parsedFontSize > 0) {
-          lineHeight = parsedFontSize * 1.5;
-        }
-      }
-    } catch {
-      // Giữ nguyên lineHeight mặc định nếu getComputedStyle gặp lỗi
-    }
-  }
-
-  // 4. Thiết lập vị trí cuộn có khoảng đệm 2 dòng để đoạn chọn không dính sát mép trên
-  const bufferLines = 2;
-  const targetScrollTop = Math.max(0, (lineCount - bufferLines) * lineHeight);
-  textareaEl.scrollTop = targetScrollTop;
-
+  applySelectionAndScroll(textareaEl, match.start, match.end);
   return true;
 }

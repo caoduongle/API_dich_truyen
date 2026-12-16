@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { StoryProject, Chapter } from '../types';
-import { Cpu } from 'lucide-react';
+import { OpenInTranslatorOptions } from '../types/audit';
+import { ClipboardList, Cpu } from 'lucide-react';
 import { getChapterFromDB } from '../services/db';
 import { useRangeState } from '../hooks/useRangeState';
 import { LogEntry } from '../hooks/useAutoTranslationQueue';
@@ -11,6 +12,8 @@ import { useAutoTranslationQueue } from '../hooks/useAutoTranslationQueue';
 
 // Sub-components
 import { TranslationConfigPanel } from './auto-translator/TranslationConfigPanel';
+import { ChapterDefectSummaryPanel } from './auto-translator/ChapterDefectSummaryPanel';
+import { ReviewQueueModal } from './auto-translator/ReviewQueueModal';
 import { ApplyGlossaryPanel } from './auto-translator/ApplyGlossaryPanel';
 import { BulkScanConfigPanel } from './auto-translator/BulkScanConfigPanel';
 import { ExportFilesPanel } from './auto-translator/ExportFilesPanel';
@@ -18,6 +21,7 @@ import { ZuminovelPublishPanel } from './auto-translator/ZuminovelPublishPanel';
 import { QueueStatusPanel } from './auto-translator/QueueStatusPanel';
 import { DiscoveredTermsPanel } from './auto-translator/DiscoveredTermsPanel';
 import { DiffModal } from './auto-translator/DiffModal';
+import { Badge } from './ui/Badge';
 import { Modal } from './ui/Modal';
 import { EmptyState } from './ui/EmptyState';
 import { Button } from './ui/Button';
@@ -36,6 +40,9 @@ interface AutoTranslatorProps {
   enableAiQaCritique: boolean;
   enableSegmentTranslation: boolean;
   enableAutoTargetedRepair?: boolean;
+  autoReviewAfterBatch?: boolean;
+  autoReviewMaxRounds?: number;
+  onOpenInTranslator?: (chapterId: string, options?: OpenInTranslatorOptions) => void;
 }
 
 export default function AutoTranslator({
@@ -47,6 +54,9 @@ export default function AutoTranslator({
   enableAiQaCritique,
   enableSegmentTranslation,
   enableAutoTargetedRepair = false,
+  autoReviewAfterBatch = true,
+  autoReviewMaxRounds = 2,
+  onOpenInTranslator,
 }: AutoTranslatorProps) {
   const totalChapters = activeProject.chapters.length || 0;
 
@@ -103,6 +113,7 @@ export default function AutoTranslator({
   const [isDriveWidgetMinimized, setIsDriveWidgetMinimized] = useState<boolean>(false);
   const [isScanWidgetVisible, setIsScanWidgetVisible] = useState<boolean>(false);
   const [isScanWidgetMinimized, setIsScanWidgetMinimized] = useState<boolean>(false);
+  const [isReviewModalOpen, setIsReviewModalOpen] = useState<boolean>(false);
 
   const [fullChaptersForDiff, setFullChaptersForDiff] = useState<Chapter[]>([]);
   const [isLoadingDiffChapters, setIsLoadingDiffChapters] = useState<boolean>(false);
@@ -158,6 +169,15 @@ export default function AutoTranslator({
     triggerExportDownload,
     handleRetryFailedChapters,
     handleRetryFailedGlossaryChapters,
+    reviewEntries: effectiveReviewEntries,
+    severeEntries: severeReviewEntries,
+    localEntries: localReviewEntries,
+    isAutoReviewing,
+    reviewProgress,
+    autoReviewError,
+    handleAutoReviewAndRepair,
+    handleStopAutoReview,
+    handleRevalidateEntry,
   } = useAutoTranslationQueue({
     activeProject,
     onUpdateProject,
@@ -188,6 +208,8 @@ export default function AutoTranslator({
     enableAiQaCritique,
     enableSegmentTranslation,
     enableAutoTargetedRepair,
+    autoReviewAfterBatch,
+    autoReviewMaxRounds,
   });
 
   // addLog cục bộ dùng chung cho panel ZumiNovel — cùng định dạng timestamp
@@ -223,12 +245,12 @@ export default function AutoTranslator({
     setLogs([]);
   }, [activeProject.id]);
 
-  // Notify parent of processing state
+  // Notify parent of processing state (including auto-review phase)
   useEffect(() => {
     if (onProcessingChange) {
-      onProcessingChange(isProcessing);
+      onProcessingChange(isProcessing || isAutoReviewing);
     }
-  }, [isProcessing, onProcessingChange]);
+  }, [isProcessing, isAutoReviewing, onProcessingChange]);
 
   // Open processing widget when queue starts
   useEffect(() => {
@@ -245,6 +267,7 @@ export default function AutoTranslator({
   const requestsPerChapter = 1 + polishCycles;
   const remainingRequests = Math.max(0, remainingChapters * requestsPerChapter);
   const hasProcessedChapters = activeProject.chapters.some(c => c.status !== 'not_started');
+
   return (
     <div id="auto-translator" className="space-y-6">
       {/* Banner tổng quan tham số */}
@@ -258,13 +281,29 @@ export default function AutoTranslator({
           <p className="text-text-muted text-xs">Hệ thống dịch tuần tự song song, tự động phát hiện và nạp từ điển gối đầu chuẩn xác.</p>
         </div>
 
-        <div className="bg-ink/60 border border-parchment-2 p-3.5 rounded-[2px] text-xs grid grid-cols-2 gap-x-4 gap-y-2 max-w-sm shrink-0">
-          <div className="text-text-muted font-medium">Mô hình AI</div>
-          <div className="text-text-main font-bold text-right font-mono text-[11px]">{selectedModel}</div>
-          <div className="text-text-muted font-medium">Tông xưng hô</div>
-          <div className="text-text-main font-semibold text-right line-clamp-1">{activeProject.tone}</div>
-          <div className="text-text-muted font-medium text-xs leading-none">Chương chưa dịch</div>
-          <div className="text-amber-400 font-bold text-right text-xs leading-none">{totalUntranslatedChapters} / {totalChapters} chap</div>
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 shrink-0">
+          <div className="bg-ink/60 border border-parchment-2 p-3.5 rounded-[2px] text-xs grid grid-cols-2 gap-x-4 gap-y-2 max-w-sm shrink-0">
+            <div className="text-text-muted font-medium">Mô hình AI</div>
+            <div className="text-text-main font-bold text-right font-mono text-[11px]">{selectedModel}</div>
+            <div className="text-text-muted font-medium">Tông xưng hô</div>
+            <div className="text-text-main font-semibold text-right line-clamp-1">{activeProject.tone}</div>
+            <div className="text-text-muted font-medium text-xs leading-none">Chương chưa dịch</div>
+            <div className="text-amber-400 font-bold text-right text-xs leading-none">{totalUntranslatedChapters} / {totalChapters} chap</div>
+          </div>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setIsReviewModalOpen(true)}
+            className="shrink-0"
+          >
+            <ClipboardList className="w-3.5 h-3.5" />
+            Danh sách rà soát
+            {effectiveReviewEntries.length > 0 && (
+              <Badge tone="warning">{effectiveReviewEntries.length}</Badge>
+            )}
+          </Button>
         </div>
       </div>
 
@@ -300,35 +339,22 @@ export default function AutoTranslator({
             setConcurrency={setConcurrency}
           />
 
-          {/* Failed chapters section */}
-          {activeProject.translationQueueState?.failedIds && activeProject.translationQueueState.failedIds.length > 0 && (
-            <div className="bg-polish/10 border border-polish/40 p-4 rounded-md space-y-2.5 animate-in slide-in-from-top-2 duration-200 shadow-xs">
-              <div className="flex items-center gap-2">
-                <span className="flex h-2 w-2 relative shrink-0">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-polish opacity-75"></span>
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-polish"></span>
-                </span>
-                <span className="text-xs font-bold text-polish uppercase tracking-wider">
-                  Phát hiện {activeProject.translationQueueState.failedIds.length} chương lỗi
-                </span>
-              </div>
-              <p className="text-[11px] text-text-main font-normal leading-relaxed max-h-24 overflow-y-auto bg-ink p-2.5 rounded-[2px] border border-parchment-2 custom-scrollbar">
-                {activeProject.translationQueueState.failedIds.map((fid) => {
-                  const chap = activeProject.chapters.find(c => c.id === fid);
-                  return chap ? chap.title : fid;
-                }).join(', ')}
-              </p>
-              <Button
-                type="button"
-                variant="primary"
-                size="md"
-                onClick={handleRetryFailedChapters}
-                disabled={isProcessing}
-                className="w-full"
-              >
-                Dịch lại các chương lỗi này
-              </Button>
-            </div>
+          {/* Khu vực chương lỗi & cần rà soát (tách 2 nhóm rõ ràng) */}
+          {(severeReviewEntries.length > 0 || localReviewEntries.length > 0 || autoReviewError) && (
+            <ChapterDefectSummaryPanel
+              severeEntries={severeReviewEntries}
+              localEntries={localReviewEntries}
+              isProcessing={isProcessing}
+              isAutoReviewing={isAutoReviewing}
+              reviewProgress={reviewProgress}
+              error={autoReviewError}
+              onRetrySevere={handleRetryFailedChapters}
+              onAutoReviewAndRepair={() => handleAutoReviewAndRepair()}
+              onStopAutoReview={handleStopAutoReview}
+              onOpenReviewModal={() => setIsReviewModalOpen(true)}
+              onOpenInTranslator={onOpenInTranslator}
+              onRetryLoad={() => handleAutoReviewAndRepair()}
+            />
           )}
 
           <ApplyGlossaryPanel
@@ -513,6 +539,21 @@ export default function AutoTranslator({
         failedIds={activeProject.glossaryScanQueueState?.failedIds}
         onRetryFailedGlossaryChapters={handleRetryFailedGlossaryChapters}
         activeProject={activeProject}
+      />
+      {/* Modal danh sách chương cần rà soát bền vững */}
+      <ReviewQueueModal
+        open={isReviewModalOpen}
+        onClose={() => setIsReviewModalOpen(false)}
+        entries={effectiveReviewEntries}
+        isProcessing={isProcessing}
+        isAutoReviewing={isAutoReviewing}
+        reviewProgress={reviewProgress}
+        error={autoReviewError}
+        onAutoReviewAndRepair={(ids) => handleAutoReviewAndRepair(ids)}
+        onStopAutoReview={handleStopAutoReview}
+        onRetrySevere={handleRetryFailedChapters}
+        onRevalidateEntry={(chapId) => handleRevalidateEntry(chapId)}
+        onOpenInTranslator={onOpenInTranslator}
       />
     </div>
   );

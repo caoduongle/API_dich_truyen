@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef } from 'react';
 import { StoryProject, GlossaryItem } from '../types';
 import { useTranslationProcess } from './useTranslationProcess';
+import { useChapterReviewQueue, ActiveQueuePhase } from './useChapterReviewQueue';
 import { useGlossaryScan } from './useGlossaryScan';
 import { useGlossaryApply } from './useGlossaryApply';
 import { useExportFiles } from './useExportFiles';
@@ -46,6 +47,8 @@ export interface UseAutoTranslationQueueProps {
   enableAiQaCritique: boolean;
   enableSegmentTranslation: boolean;
   enableAutoTargetedRepair?: boolean;
+  autoReviewAfterBatch?: boolean;
+  autoReviewMaxRounds?: number;
 }
 
 export interface LogEntry {
@@ -58,14 +61,29 @@ export function useAutoTranslationQueue(props: UseAutoTranslationQueueProps) {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [autoDiscoveredBatch, setAutoDiscoveredBatch] = useState<GlossaryItem[]>([]);
   const currentApiKeyIndexRef = useRef<number>(0);
+  const activeQueuePhaseRef = useRef<ActiveQueuePhase>('idle');
 
   const addLog = useCallback((message: string, type: LogEntry['type'] = 'info') => {
     const time = new Date().toLocaleTimeString('vi-VN');
     setLogs((prev) => [...prev, { timestamp: time, type, message }]);
   }, []);
 
+  const chapterReview = useChapterReviewQueue({
+    activeProject: props.activeProject,
+    onUpdateProject: props.onUpdateProject,
+    apiKeys: props.apiKeys,
+    selectedModel: props.selectedModel,
+    enableAiQaCritique: props.enableAiQaCritique,
+    autoReviewMaxRounds: props.autoReviewMaxRounds,
+    activeQueuePhaseRef,
+    currentApiKeyIndexRef,
+    addLog,
+  });
+
   const translation = useTranslationProcess({
     ...props,
+    activeQueuePhaseRef,
+    onRunPostBatchAutoReview: chapterReview.handleAutoReviewAndRepair,
     currentApiKeyIndexRef,
     addLog,
     setAutoDiscoveredBatch,
@@ -91,6 +109,7 @@ export function useAutoTranslationQueue(props: UseAutoTranslationQueueProps) {
 
   return {
     ...translation,
+    ...chapterReview,
     ...glossaryScan,
     ...glossaryApply,
     ...exportFiles,

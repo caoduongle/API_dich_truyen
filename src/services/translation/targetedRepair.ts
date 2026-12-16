@@ -17,6 +17,7 @@ import {
 import { callGeminiDirect } from '../directGeminiClient';
 import type { GeminiWaitStatusInfo } from '../gemini/types';
 import {
+  hasHanLeakInParagraph,
   mapTranslatedParagraphToSourceWindow,
   runDeterministicTranslationChecks,
   splitNonEmptyParagraphs,
@@ -25,7 +26,13 @@ import {
   analyzeStructureParity,
   extractParagraphSignature,
   normalizeTranslatedPunctuation,
+  splitTitleAndBodyParagraphs,
 } from './structureParity';
+import {
+  detectSafeAdditionsToRemove,
+  detectSplitParagraphPairs,
+  locateMissingSourceParagraphs,
+} from './paragraphAlignment';
 import { DirectQaCritiqueIssue } from './types';
 
 export interface TargetedParagraphRepairParams {
@@ -51,6 +58,7 @@ export interface TargetedParagraphRepairResult {
   rejectedParagraphIndices: number[];
   rejectionReasons?: Record<number, string>;
   recoveredOmissionCount?: number;
+  removedAdditionCount?: number;
   successKeyIndex: number;
 }
 
@@ -63,6 +71,27 @@ interface ParagraphSpan {
 
 interface TargetedRepairAiResponse {
   repairedParagraph: string;
+}
+
+function isQuotaExhaustedError(err: unknown): boolean {
+  if (!err) return false;
+  const code = typeof err === 'object' ? (err as { code?: string }).code : undefined;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    code === 'ALL_KEYS_EXHAUSTED' ||
+    msg.includes('ALL_KEYS_EXHAUSTED') ||
+    msg.includes('Toàn bộ API Key đã hết hạn mức') ||
+    msg.includes('Toàn bộ API Key đang tạm nghỉ') ||
+    msg.includes('Toàn bộ API Key đang giãn cách')
+  );
+}
+
+function isStructuralCountMismatchIssue(issue: DirectQaCritiqueIssue): boolean {
+  return (
+    (issue.type === 'omission' || issue.type === 'addition') &&
+    issue.source === 'deterministic' &&
+    Boolean(issue.description?.startsWith('[Cấu trúc 1-1]'))
+  );
 }
 
 function isTargetedRepairResponse(val: unknown): val is TargetedRepairAiResponse {
@@ -231,6 +260,37 @@ export async function repairChapterCriticalIssuesDirect(
   const sourceParas = splitNonEmptyParagraphs(sourceText || '');
   const transParas = spans.map((s) => s.trimmed);
 
+  const srcSplitInit = splitTitleAndBodyParagraphs(sourceParas);
+  const tgtSplitInit = splitTitleAndBodyParagraphs(transParas);
+
+  const hasTargetedOmissionIssue = issues.some(
+    (issue, idx) =>
+      issue &&
+      issue.type === 'omission' &&
+      issue.severity === 'critical' &&
+      !issue.repaired &&
+      (!Array.isArray(targetIssueIndices) ||
+        targetIssueIndices.length === 0 ||
+        targetIssueIndices.includes(idx))
+  );
+  const hasTargetedAdditionIssue = issues.some(
+    (issue, idx) =>
+      issue &&
+      issue.type === 'addition' &&
+      issue.severity === 'critical' &&
+      !issue.repaired &&
+      (!Array.isArray(targetIssueIndices) ||
+        targetIssueIndices.length === 0 ||
+        targetIssueIndices.includes(idx))
+  );
+
+  const hasRecoverableOmissions =
+    (sourceParas.length > spans.length || srcSplitInit.body.length > tgtSplitInit.body.length) &&
+    hasTargetedOmissionIssue;
+  const hasRepairableAdditions =
+    (spans.length > sourceParas.length || tgtSplitInit.body.length > srcSplitInit.body.length) &&
+    hasTargetedAdditionIssue;
+
   const selectedIndices = new Set<number>();
   if (Array.isArray(targetIssueIndices) && targetIssueIndices.length > 0) {
     for (const idx of targetIssueIndices) {
@@ -252,11 +312,15 @@ export async function repairChapterCriticalIssuesDirect(
     });
   }
 
-  // Nhóm các lỗi cần sửa theo paragraphIndex (mỗi đoạn tối đa 1 lần gọi sửa / lượt)
+  // Nhóm các lỗi cần sửa theo paragraphIndex (loại trừ các lỗi lệch số đoạn để tránh viết lại nhầm đoạn sạch đầu chương)
   const issuesByParagraph = new Map<number, Array<{ issueIdx: number; issue: DirectQaCritiqueIssue }>>();
   for (const issueIdx of selectedIndices) {
     const issue = issues[issueIdx];
-    const pIdx = issue?.paragraphIndex;
+    if (!issue) continue;
+    if (isStructuralCountMismatchIssue(issue) || (issue.type === 'addition' && hasRepairableAdditions)) {
+      continue;
+    }
+    const pIdx = issue.paragraphIndex;
     if (typeof pIdx !== 'number' || pIdx < 0 || pIdx >= spans.length) {
       continue;
     }
@@ -265,19 +329,11 @@ export async function repairChapterCriticalIssuesDirect(
     issuesByParagraph.set(pIdx, list);
   }
 
-  const hasRecoverableOmissions =
-    sourceParas.length > spans.length &&
-    issues.some(
-      (issue, idx) =>
-        issue &&
-        issue.type === 'omission' &&
-        issue.severity === 'critical' &&
-        !issue.repaired &&
-        !selectedIndices.has(idx) &&
-        typeof issue.paragraphIndex !== 'number'
-    );
-
-  if ((issuesByParagraph.size === 0 && !hasRecoverableOmissions) || !hasActiveAICredentials(apiKeys)) {
+  const hasAiCreds = hasActiveAICredentials(apiKeys);
+  if (
+    (issuesByParagraph.size === 0 && !hasRecoverableOmissions && !hasRepairableAdditions) ||
+    (!hasAiCreds && !hasRepairableAdditions)
+  ) {
     return {
       repairedTranslatedText: translatedText,
       updatedIssues: issues.map((it) => ({ ...it })),
@@ -293,7 +349,8 @@ export async function repairChapterCriticalIssuesDirect(
   const replacementByParagraph = new Map<number, string>();
   let currentKeyIndex = startKeyIndex;
 
-  for (const [pIdx, entries] of issuesByParagraph.entries()) {
+  if (hasAiCreds) {
+    for (const [pIdx, entries] of issuesByParagraph.entries()) {
     if (signal?.aborted) {
       rejectedParagraphIndices.push(pIdx);
       rejectionReasons[pIdx] = 'Quá trình sửa bị hủy theo yêu cầu.';
@@ -426,7 +483,7 @@ export async function repairChapterCriticalIssuesDirect(
         repairedTextForPara = candidatePara;
         break;
       } catch (err: any) {
-        if (err?.name === 'AbortError' || signal?.aborted) {
+        if (err?.name === 'AbortError' || signal?.aborted || isQuotaExhaustedError(err)) {
           throw err;
         }
         lastRejectReason = `Lỗi gọi AI khi sửa đoạn (${err?.message || 'không xác định'}).`;
@@ -441,6 +498,7 @@ export async function repairChapterCriticalIssuesDirect(
       rejectedParagraphIndices.push(pIdx);
       rejectionReasons[pIdx] = lastRejectReason;
     }
+  }
   }
 
   // Ghép ngược từ cuối về đầu theo đúng char offset để các đoạn không sửa giữ nguyên từng ký tự
@@ -467,6 +525,7 @@ export async function repairChapterCriticalIssuesDirect(
       ? analyzeStructureParity(sourceText, repairedTranslatedText).paragraphCountDelta
       : 0;
   if (
+    hasAiCreds &&
     !signal?.aborted &&
     sourceParas.length > currentSpans.length &&
     sourceParas.length > 0
@@ -576,7 +635,7 @@ export async function repairChapterCriticalIssuesDirect(
           translatedText: insertedPara,
           glossary,
         });
-        if (insertedCheck.some((v) => v.type === 'raw_leak')) {
+        if (hasHanLeakInParagraph(insertedPara) || insertedCheck.some((v) => v.type === 'raw_leak')) {
           continue;
         }
 
@@ -599,7 +658,7 @@ export async function repairChapterCriticalIssuesDirect(
           recoveredOmissionCount++;
         }
       } catch (omissionErr: any) {
-        if (omissionErr?.name === 'AbortError' || signal?.aborted) {
+        if (omissionErr?.name === 'AbortError' || signal?.aborted || isQuotaExhaustedError(omissionErr)) {
           throw omissionErr;
         }
         // Bỏ qua an toàn nếu gọi API phục hồi đoạn thiếu thất bại
@@ -607,7 +666,224 @@ export async function repairChapterCriticalIssuesDirect(
     }
   }
 
+  // Pha bổ sung (Feature 178): Khôi phục đoạn thiếu bằng căn gióng cấu trúc nếu AI QA không cung cấp trích đoạn Hán (hoặc tắt AI QA)
+  if (hasAiCreds && !signal?.aborted && hasTargetedOmissionIssue && currentParagraphDelta > 0) {
+    const curParasForAlign = splitNonEmptyParagraphs(repairedTranslatedText);
+    const srcSplit = splitTitleAndBodyParagraphs(sourceParas);
+    const tgtSplit = splitTitleAndBodyParagraphs(curParasForAlign);
+    const tgtOffset = tgtSplit.hasTitle ? 1 : 0;
+
+    if (srcSplit.body.length > tgtSplit.body.length) {
+      const missingLocations = locateMissingSourceParagraphs(
+        srcSplit.body,
+        tgtSplit.body,
+        glossary
+      );
+      // Chèn từ cuối lên đầu để không làm dịch vị trí các đoạn đứng trước
+      const orderedLocations = [...missingLocations].sort(
+        (a, b) => b.sourceBodyIndex - a.sourceBodyIndex
+      );
+
+      for (const loc of orderedLocations) {
+        if (signal?.aborted || currentParagraphDelta <= 0) break;
+        const omittedSrcIdx = loc.sourceBodyIndex;
+        const omittedSrcPara = loc.sourceParagraph;
+        const prevWindow = omittedSrcIdx > 0 ? srcSplit.body[omittedSrcIdx - 1] : '';
+        const nextWindow =
+          omittedSrcIdx + 1 < srcSplit.body.length ? srcSplit.body[omittedSrcIdx + 1] : '';
+        const sourceWindow = [prevWindow, omittedSrcPara, nextWindow].filter(Boolean).join('\n\n');
+        const { entries: relevantGlossary } = filterGlossaryForChapter(sourceWindow, glossary || [], {
+          includePinned: getIncludePinnedGlossaryPreference(),
+        });
+
+        const latestSpans = scanParagraphSpans(repairedTranslatedText);
+        const insertAfterSpanIdx =
+          loc.insertAfterTargetBodyIndex >= 0
+            ? Math.min(latestSpans.length - 1, loc.insertAfterTargetBodyIndex + tgtOffset)
+            : tgtOffset - 1;
+        const prevTrans =
+          insertAfterSpanIdx >= 0 ? latestSpans[insertAfterSpanIdx]?.trimmed || '' : '';
+        const nextTrans =
+          insertAfterSpanIdx + 1 < latestSpans.length
+            ? latestSpans[insertAfterSpanIdx + 1]?.trimmed || ''
+            : '';
+
+        const { systemInstruction, prompt, schema } = buildTargetedRepairPayload({
+          sourceWindow,
+          primarySourceParagraph: omittedSrcPara,
+          prevContext: prevTrans,
+          targetParagraph: `(Đoạn này bị bỏ sót chưa có trong bản dịch. Hãy dịch trọn vẹn 1-1 từ [CÂU / ĐOẠN NGUỒN TRỌNG TÂM]: ${omittedSrcPara})`,
+          nextContext: nextTrans,
+          issuesForParagraph: [
+            {
+              type: 'omission',
+              severity: 'critical',
+              targetText: '',
+              description: `Khôi phục đoạn gốc bị bỏ sót tại vị trí đoạn ${omittedSrcIdx + 1}.`,
+            },
+          ],
+          relevantGlossary,
+          genre,
+          tone,
+          description,
+        });
+
+        try {
+          const response = await callGeminiDirect({
+            apiKeys,
+            model,
+            prompt,
+            systemInstruction,
+            schema,
+            temperature: 0.2,
+            startKeyIndex: currentKeyIndex,
+            signal,
+            enableProactivePacing: true,
+            autoWaitForCooldown: true,
+            ...(onWaitStatus ? { onWaitStatus } : {}),
+          });
+          if (typeof response.successKeyIndex === 'number') {
+            currentKeyIndex = response.successKeyIndex;
+          }
+          const parsed = parseGeminiStructuredResponse<TargetedRepairAiResponse>(response.text, {
+            validator: isTargetedRepairResponse,
+            contextName: 'targetedRepair',
+          });
+          const insertedPara = normalizeTranslatedPunctuation(parsed.repairedParagraph)
+            .replace(/[\r\n]+/g, ' ')
+            .trim();
+          if (!insertedPara || hasHanLeakInParagraph(insertedPara)) continue;
+
+          const insertedSig = extractParagraphSignature(insertedPara, 'vi');
+          const omittedSrcSig = extractParagraphSignature(omittedSrcPara, 'zh');
+          if (
+            insertedSig.cjkPunctuationCount > 0 ||
+            (omittedSrcSig.hasDirectDialogue && !insertedSig.hasDirectDialogue)
+          ) {
+            continue;
+          }
+
+          let candidateWithInsert: string;
+          if (insertAfterSpanIdx < 0) {
+            candidateWithInsert =
+              latestSpans.length > 0 ? `${insertedPara}\n\n${repairedTranslatedText}` : insertedPara;
+          } else {
+            const anchorSpan = latestSpans[insertAfterSpanIdx];
+            candidateWithInsert =
+              repairedTranslatedText.slice(0, anchorSpan.end) +
+              `\n\n${insertedPara}` +
+              repairedTranslatedText.slice(anchorSpan.end);
+          }
+
+          const nextParity = analyzeStructureParity(sourceText, candidateWithInsert);
+          if (nextParity.paragraphCountDelta < currentParagraphDelta) {
+            repairedTranslatedText = candidateWithInsert;
+            currentParagraphDelta = nextParity.paragraphCountDelta;
+            recoveredOmissionCount++;
+          }
+        } catch (alignOmissionErr: any) {
+          if (alignOmissionErr?.name === 'AbortError' || signal?.aborted || isQuotaExhaustedError(alignOmissionErr)) {
+            throw alignOmissionErr;
+          }
+        }
+      }
+    }
+  }
+
+  // Pha xử lý thừa đoạn an toàn (Feature 178): ưu tiên gộp đoạn bị tách đôi, chỉ xóa khi có bằng chứng an toàn cứng
+  let removedAdditionCount = 0;
+  const removedAdditionSpanIndices = new Set<number>();
+  if (!signal?.aborted && hasTargetedAdditionIssue && currentParagraphDelta > 0) {
+    const srcSplit = splitTitleAndBodyParagraphs(sourceParas);
+    const curParasBeforeMerge = splitNonEmptyParagraphs(repairedTranslatedText);
+    const tgtSplitBeforeMerge = splitTitleAndBodyParagraphs(curParasBeforeMerge);
+    const tgtOffset = tgtSplitBeforeMerge.hasTitle ? 1 : 0;
+
+    if (tgtSplitBeforeMerge.body.length > srcSplit.body.length) {
+      // 1. Gộp các cặp đoạn bị tách đôi (tuyệt đối không xóa)
+      const splitMerges = detectSplitParagraphPairs(
+        srcSplit.body,
+        tgtSplitBeforeMerge.body,
+        glossary
+      );
+      for (const merge of splitMerges) {
+        if (currentParagraphDelta <= 0) break;
+        const latestSpans = scanParagraphSpans(repairedTranslatedText);
+        const spanA = latestSpans[merge.firstTargetBodyIndex + tgtOffset];
+        const spanB = latestSpans[merge.secondTargetBodyIndex + tgtOffset];
+        if (!spanA || !spanB) continue;
+
+        const candidateMerged =
+          repairedTranslatedText.slice(0, spanA.start) +
+          merge.mergedText +
+          repairedTranslatedText.slice(spanB.end);
+        const nextParity = analyzeStructureParity(sourceText, candidateMerged);
+        if (nextParity.paragraphCountDelta < currentParagraphDelta) {
+          repairedTranslatedText = candidateMerged;
+          currentParagraphDelta = nextParity.paragraphCountDelta;
+          removedAdditionCount++;
+        }
+      }
+
+      // 2. Xóa các đoạn thừa có bằng chứng an toàn cứng (trùng lặp kề, nhiễu meta, hoặc AI addition an toàn)
+      const curParasAfterMerge = splitNonEmptyParagraphs(repairedTranslatedText);
+      const tgtSplitAfterMerge = splitTitleAndBodyParagraphs(curParasAfterMerge);
+      const nextOffset = tgtSplitAfterMerge.hasTitle ? 1 : 0;
+
+      if (tgtSplitAfterMerge.body.length > srcSplit.body.length && currentParagraphDelta > 0) {
+        const aiAdditionBodyIndices = issues
+          .filter(
+            (iss) =>
+              iss &&
+              iss.source === 'ai_critique' &&
+              iss.type === 'addition' &&
+              iss.severity === 'critical' &&
+              !iss.repaired &&
+              typeof iss.paragraphIndex === 'number'
+          )
+          .map((iss) => (iss.paragraphIndex as number) - nextOffset)
+          .filter((idx) => idx >= 0);
+
+        const safeRemovals = detectSafeAdditionsToRemove({
+          sourceBody: srcSplit.body,
+          targetBody: tgtSplitAfterMerge.body,
+          aiAdditionIndices: aiAdditionBodyIndices,
+          glossary,
+        });
+
+        for (const rem of safeRemovals) {
+          if (currentParagraphDelta <= 0) break;
+          const latestSpans = scanParagraphSpans(repairedTranslatedText);
+          const spanIdx = rem.targetBodyIndex + nextOffset;
+          const targetSpan = latestSpans[spanIdx];
+          if (!targetSpan) continue;
+
+          let candidateRemoved: string;
+          if (spanIdx === 0 && latestSpans.length > 1) {
+            candidateRemoved = repairedTranslatedText.slice(latestSpans[1].start);
+          } else if (spanIdx > 0) {
+            const prevSpan = latestSpans[spanIdx - 1];
+            candidateRemoved =
+              repairedTranslatedText.slice(0, prevSpan.end) +
+              repairedTranslatedText.slice(targetSpan.end);
+          } else {
+            continue;
+          }
+
+          const nextParity = analyzeStructureParity(sourceText, candidateRemoved);
+          if (nextParity.paragraphCountDelta < currentParagraphDelta) {
+            repairedTranslatedText = candidateRemoved;
+            currentParagraphDelta = nextParity.paragraphCountDelta;
+            removedAdditionCount++;
+            removedAdditionSpanIndices.add(spanIdx);
+          }
+        }
+      }
+    }
+  }
+
   const parityRestoredByOmissionRecovery = recoveredOmissionCount > 0 && currentParagraphDelta === 0;
+  const parityRestoredByAdditionRepair = removedAdditionCount > 0 && currentParagraphDelta === 0;
   const updatedIssues: DirectQaCritiqueIssue[] = issues.map((issue, idx) => {
     if (recoveredOmissionIssueIndices.has(idx)) {
       return { ...issue, repaired: true };
@@ -616,9 +892,23 @@ export async function repairChapterCriticalIssuesDirect(
       parityRestoredByOmissionRecovery &&
       issue &&
       issue.type === 'omission' &&
-      issue.severity === 'critical' &&
-      issue.source === 'deterministic' &&
-      issue.description?.startsWith('[Cấu trúc 1-1]')
+      issue.severity === 'critical'
+    ) {
+      return { ...issue, repaired: true };
+    }
+    if (
+      parityRestoredByAdditionRepair &&
+      issue &&
+      issue.type === 'addition' &&
+      issue.severity === 'critical'
+    ) {
+      return { ...issue, repaired: true };
+    }
+    if (
+      issue &&
+      issue.type === 'addition' &&
+      typeof issue.paragraphIndex === 'number' &&
+      removedAdditionSpanIndices.has(issue.paragraphIndex)
     ) {
       return { ...issue, repaired: true };
     }
@@ -639,6 +929,7 @@ export async function repairChapterCriticalIssuesDirect(
     rejectedParagraphIndices,
     ...(Object.keys(rejectionReasons).length > 0 ? { rejectionReasons } : {}),
     ...(recoveredOmissionCount > 0 ? { recoveredOmissionCount } : {}),
+    ...(removedAdditionCount > 0 ? { removedAdditionCount } : {}),
     successKeyIndex: currentKeyIndex,
   };
 }
