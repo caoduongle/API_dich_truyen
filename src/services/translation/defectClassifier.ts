@@ -15,11 +15,10 @@ import {
   GlossaryItem,
   ReviewDefectType,
 } from '../../types';
-import { analyzeStructureParity } from './structureParity';
+import { analyzeStructureParity, checkStructureParityIssues } from './structureParity';
 import {
   checkChapterTitleIntegrity,
   hasHanLeakInParagraph,
-  runDeterministicTranslationChecks,
   splitNonEmptyParagraphs,
 } from './translationValidation';
 import { ChapterDefectClassification, DirectQaCritiqueIssue } from './types';
@@ -538,8 +537,126 @@ export function hydrateLegacyReviewQueueSync(params: {
 }
 
 /**
+ * Kiểm tra nhanh từ metadata + failedIds xem bộ truyện cũ có cần đọc nội dung chương từ IndexedDB
+ * để khởi tạo danh sách rà soát hay không (truyện 0% đã dịch và không có failedIds bỏ qua DB).
+ */
+export function needsChapterLoadForReviewHydration(
+  chapters: ChapterMetadata[] | undefined,
+  existingFailedIds?: string[]
+): boolean {
+  if (Array.isArray(existingFailedIds) && existingFailedIds.length > 0) {
+    return true;
+  }
+  if (!Array.isArray(chapters) || chapters.length === 0) {
+    return false;
+  }
+  return chapters.some((c) => Boolean(c && c.status !== 'not_started'));
+}
+
+/**
+ * Đánh giá nhẹ 1 chương cũ để dựng mục rà soát (không chạy OpenCC / quét toàn bộ từ điển).
+ */
+export function evaluateLegacyChapterForReview(params: {
+  chapter: Chapter;
+  failedSet: Set<string>;
+  nowIso: string;
+}): { entry: ChapterReviewEntry | null; isSevere: boolean } {
+  const { chapter: chap, failedSet, nowIso } = params;
+  if (!chap || !chap.id) {
+    return { entry: null, isSevere: false };
+  }
+
+  const effectiveTranslated = (chap.polishedTranslation || chap.rawTranslation || '').trim();
+  const inLegacyFailed = failedSet.has(chap.id);
+
+  // Bỏ qua chương chưa dịch nếu không nằm trong failedIds
+  if (chap.status === 'not_started' && !inLegacyFailed && !effectiveTranslated) {
+    return { entry: null, isSevere: false };
+  }
+
+  const storedIssues: DirectQaCritiqueIssue[] = Array.isArray(chap.qaIssues)
+    ? chap.qaIssues
+    : [];
+  const lightweightIssues: DirectQaCritiqueIssue[] =
+    chap.sourceText?.trim() && effectiveTranslated
+      ? [
+          ...checkChapterTitleIntegrity({
+            sourceText: chap.sourceText,
+            translatedText: effectiveTranslated,
+            chapterTitle: chap.title,
+          }),
+          ...checkStructureParityIssues({
+            sourceText: chap.sourceText,
+            translatedText: effectiveTranslated,
+          }),
+        ]
+      : [];
+
+  // Gộp vấn đề lưu sẵn và kiểm tra cấu trúc/tiêu đề nhẹ (loại trùng theo type + paragraphIndex)
+  const mergedIssues: DirectQaCritiqueIssue[] = [...storedIssues];
+  for (const det of lightweightIssues) {
+    const dup = mergedIssues.some(
+      (existing) =>
+        existing.type === det.type && existing.paragraphIndex === det.paragraphIndex
+    );
+    if (!dup) mergedIssues.push(det);
+  }
+
+  const classification = classifyChapterDefect({
+    sourceText: chap.sourceText || '',
+    translatedText: effectiveTranslated,
+    qaIssues: mergedIssues,
+    executionSucceeded: !(inLegacyFailed && !effectiveTranslated),
+    chapterStatus: chap.status,
+    chapterTitle: chap.title,
+  });
+
+  if (classification.severity === 'clean') {
+    if (inLegacyFailed) {
+      // Nếu nằm trong failedIds cũ nhưng không còn dấu hiệu chi tiết khác -> giữ mức severe an toàn
+      const fallbackClassification = classifyChapterDefect({
+        sourceText: chap.sourceText || '',
+        translatedText: effectiveTranslated,
+        qaIssues: [],
+        executionSucceeded: false,
+        executionError: 'Chương được đánh dấu lỗi từ phiên dịch trước',
+        chapterStatus: chap.status,
+        chapterTitle: chap.title,
+      });
+      const fallbackEntry = buildChapterReviewEntry({
+        chapterId: chap.id,
+        chapterTitle: chap.title,
+        sourceText: chap.sourceText || '',
+        translatedText: effectiveTranslated,
+        classification: fallbackClassification,
+        nowIso,
+      });
+      return {
+        entry: fallbackEntry,
+        isSevere: Boolean(fallbackEntry && fallbackEntry.severity === 'severe'),
+      };
+    }
+    return { entry: null, isSevere: false };
+  }
+
+  const entry = buildChapterReviewEntry({
+    chapterId: chap.id,
+    chapterTitle: chap.title,
+    sourceText: chap.sourceText || '',
+    translatedText: effectiveTranslated,
+    classification,
+    nowIso,
+  });
+  return {
+    entry,
+    isSevere: Boolean(entry && entry.severity === 'severe'),
+  };
+}
+
+/**
  * Tái tạo danh sách "Cần rà soát" cho dự án cũ (FR-015) từ các bản ghi Chapter đầy đủ trong IndexedDB.
- * Không gọi AI; tách lại đúng severeFailedIds để không ép dịch lại các chương lỗi cục bộ.
+ * Không gọi AI và bỏ qua quét đối chiếu toàn bộ bảng từ điển khi đổi truyện để tránh đơ giao diện;
+ * giữ nguyên tham số `glossary` tùy chọn để tương thích ngược với caller cũ.
  */
 export function hydrateLegacyReviewQueueFromChapters(params: {
   chapters: Chapter[];
@@ -552,7 +669,6 @@ export function hydrateLegacyReviewQueueFromChapters(params: {
 } {
   const {
     chapters,
-    glossary = [],
     existingFailedIds = [],
     nowIso = new Date().toISOString(),
   } = params;
@@ -562,91 +678,95 @@ export function hydrateLegacyReviewQueueFromChapters(params: {
   const severeFailedIds: string[] = [];
 
   for (const chap of chapters || []) {
-    if (!chap || !chap.id) continue;
-    const effectiveTranslated = (chap.polishedTranslation || chap.rawTranslation || '').trim();
-    const inLegacyFailed = failedSet.has(chap.id);
-
-    // Bỏ qua chương chưa dịch nếu không nằm trong failedIds
-    if (chap.status === 'not_started' && !inLegacyFailed && !effectiveTranslated) {
-      continue;
-    }
-
-    const storedIssues: DirectQaCritiqueIssue[] = Array.isArray(chap.qaIssues)
-      ? chap.qaIssues
-      : [];
-    const deterministicIssues =
-      chap.sourceText?.trim() && effectiveTranslated
-        ? runDeterministicTranslationChecks({
-            sourceText: chap.sourceText,
-            translatedText: effectiveTranslated,
-            glossary,
-            includeStructureParity: true,
-            chapterTitle: chap.title,
-          })
-        : [];
-
-    // Gộp vấn đề lưu sẵn và kiểm tra tất định hiện tại (loại trùng theo type + paragraphIndex)
-    const mergedIssues: DirectQaCritiqueIssue[] = [...storedIssues];
-    for (const det of deterministicIssues) {
-      const dup = mergedIssues.some(
-        (existing) =>
-          existing.type === det.type && existing.paragraphIndex === det.paragraphIndex
-      );
-      if (!dup) mergedIssues.push(det);
-    }
-
-    const classification = classifyChapterDefect({
-      sourceText: chap.sourceText || '',
-      translatedText: effectiveTranslated,
-      qaIssues: mergedIssues,
-      executionSucceeded: !(inLegacyFailed && !effectiveTranslated),
-      chapterStatus: chap.status,
-      chapterTitle: chap.title,
-    });
-
-    if (classification.severity === 'clean') {
-      if (inLegacyFailed) {
-        // Nếu nằm trong failedIds cũ nhưng không còn dấu hiệu chi tiết khác -> giữ mức severe an toàn
-        const fallbackClassification = classifyChapterDefect({
-          sourceText: chap.sourceText || '',
-          translatedText: effectiveTranslated,
-          qaIssues: [],
-          executionSucceeded: false,
-          executionError: 'Chương được đánh dấu lỗi từ phiên dịch trước',
-          chapterStatus: chap.status,
-          chapterTitle: chap.title,
-        });
-        const entry = buildChapterReviewEntry({
-          chapterId: chap.id,
-          chapterTitle: chap.title,
-          sourceText: chap.sourceText || '',
-          translatedText: effectiveTranslated,
-          classification: fallbackClassification,
-          nowIso,
-        });
-        if (entry) {
-          reviewQueue.push(entry);
-          severeFailedIds.push(chap.id);
-        }
-      }
-      continue;
-    }
-
-    const entry = buildChapterReviewEntry({
-      chapterId: chap.id,
-      chapterTitle: chap.title,
-      sourceText: chap.sourceText || '',
-      translatedText: effectiveTranslated,
-      classification,
+    const { entry, isSevere } = evaluateLegacyChapterForReview({
+      chapter: chap,
+      failedSet,
       nowIso,
     });
     if (entry) {
       reviewQueue.push(entry);
-      if (entry.severity === 'severe') {
-        severeFailedIds.push(chap.id);
+      if (isSevere) {
+        severeFailedIds.push(entry.chapterId);
       }
     }
   }
 
   return { reviewQueue, severeFailedIds };
+}
+
+export interface AsyncLegacyHydrationOptions {
+  chapters: Chapter[];
+  existingFailedIds?: string[];
+  nowIso?: string;
+  chunkSize?: number;
+  signal?: AbortSignal;
+  yieldToMain?: () => Promise<void>;
+}
+
+export interface AsyncLegacyHydrationResult {
+  reviewQueue: ChapterReviewEntry[];
+  severeFailedIds: string[];
+  completed: boolean;
+}
+
+const defaultYieldToMain = (): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+
+/**
+ * Phiên bản bất đồng bộ chia lô cho `hydrateLegacyReviewQueueFromChapters`:
+ * xử lý từng lô chương nhỏ rồi nhường vòng lặp sự kiện và hỗ trợ hủy ngang qua `AbortSignal`.
+ */
+export async function hydrateLegacyReviewQueueFromChaptersAsync(
+  params: AsyncLegacyHydrationOptions
+): Promise<AsyncLegacyHydrationResult> {
+  const {
+    chapters,
+    existingFailedIds = [],
+    nowIso = new Date().toISOString(),
+    chunkSize = 25,
+    signal,
+    yieldToMain = defaultYieldToMain,
+  } = params;
+
+  if (signal?.aborted) {
+    return { reviewQueue: [], severeFailedIds: [], completed: false };
+  }
+
+  const list = Array.isArray(chapters) ? chapters : [];
+  const safeChunkSize = Number.isFinite(chunkSize) && chunkSize >= 1 ? Math.floor(chunkSize) : 25;
+  const failedSet = new Set(existingFailedIds);
+  const reviewQueue: ChapterReviewEntry[] = [];
+  const severeFailedIds: string[] = [];
+
+  for (let i = 0; i < list.length; i += safeChunkSize) {
+    if (signal?.aborted) {
+      return { reviewQueue: [], severeFailedIds: [], completed: false };
+    }
+
+    const end = Math.min(list.length, i + safeChunkSize);
+    for (let j = i; j < end; j++) {
+      const { entry, isSevere } = evaluateLegacyChapterForReview({
+        chapter: list[j],
+        failedSet,
+        nowIso,
+      });
+      if (entry) {
+        reviewQueue.push(entry);
+        if (isSevere) {
+          severeFailedIds.push(entry.chapterId);
+        }
+      }
+    }
+
+    if (end < list.length) {
+      await yieldToMain();
+      if (signal?.aborted) {
+        return { reviewQueue: [], severeFailedIds: [], completed: false };
+      }
+    }
+  }
+
+  return { reviewQueue, severeFailedIds, completed: true };
 }

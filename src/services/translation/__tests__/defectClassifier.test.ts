@@ -1,12 +1,14 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   buildChapterReviewEntry,
   classifyChapterDefect,
   computeChapterContentFingerprint,
   hydrateLegacyReviewQueueFromChapters,
+  hydrateLegacyReviewQueueFromChaptersAsync,
+  needsChapterLoadForReviewHydration,
   sanitizeReviewQueue,
 } from '../defectClassifier';
-import { Chapter } from '../../../types';
+import { Chapter, ChapterMetadata, GlossaryItem } from '../../../types';
 
 describe('defectClassifier (Feature 178)', () => {
   it('classifies empty, <10% translated, >=50% Han-leak, and >=50% missing paragraphs as severe', () => {
@@ -261,5 +263,125 @@ describe('defectClassifier (Feature 178)', () => {
     expect(hanInTitle.severity).toBe('local');
     expect(hanInTitle.defectSummary).toContain('sót chữ Hán');
     expect(hanInTitle.affectedParagraphIndices).toEqual([0]);
+  });
+
+  it('Feature 180: evaluates needsChapterLoadForReviewHydration fast-path and excludes glossary/OpenCC rescan on switch hydration', () => {
+    const notStarted674: ChapterMetadata[] = Array.from({ length: 674 }, (_, i) => ({
+      id: `ns_${i}`,
+      title: `Chưa dịch ${i + 1}`,
+      status: 'not_started',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }));
+
+    expect(needsChapterLoadForReviewHydration(notStarted674, [])).toBe(false);
+    expect(needsChapterLoadForReviewHydration([], ['legacy_fail'])).toBe(true);
+    expect(
+      needsChapterLoadForReviewHydration(
+        [...notStarted674, { ...notStarted674[0], id: 'done_1', status: 'completed' }],
+        []
+      )
+    ).toBe(true);
+
+    // Chapter clean structurally but with an unapplied glossary term should NOT trigger OpenCC/glossary check during hydration,
+    // while stored qaIssues + Han leaks + missing paragraphs + title defects are still preserved.
+    const largeGlossary: GlossaryItem[] = [
+      { id: 'g1', chinese: '萧炎', pinyin: 'Tiêu Viêm', vietnamese: 'Tiêu Viêm', type: 'character', note: '' },
+    ];
+    const chapters: Chapter[] = [
+      {
+        id: 'chap-clean-struct',
+        title: 'Chương 1',
+        sourceText: '萧炎点头。\n\n他转身离开。',
+        rawTranslation: 'Tiêu Nham gật đầu.\n\nHắn xoay người rời đi.',
+        polishedTranslation: 'Tiêu Nham gật đầu.\n\nHắn xoay người rời đi.',
+        paragraphs: [],
+        translatedLines: [],
+        status: 'completed',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        id: 'chap-stored-qa',
+        title: 'Chương 2',
+        sourceText: '第二章 入城\n\n原文一段。',
+        rawTranslation: 'Chương 2: Vào thành\n\nMột đoạn sạch.',
+        polishedTranslation: 'Chương 2: Vào thành\n\nMột đoạn sạch.',
+        paragraphs: [],
+        translatedLines: [],
+        status: 'completed',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        qaIssues: [
+          {
+            type: 'terminology',
+            severity: 'critical',
+            targetText: 'Một đoạn sạch.',
+            description: 'Stored terminology issue',
+            paragraphIndex: 1,
+          },
+        ],
+      },
+      {
+        id: 'chap-han-leak',
+        title: 'Chương 3',
+        sourceText: '第一段。\n\n第二段。\n\n第三段。\n\n第四段。',
+        rawTranslation: 'Đoạn 1.\n\nĐoạn 2 còn 字.\n\nĐoạn 3.\n\nĐoạn 4.',
+        polishedTranslation: 'Đoạn 1.\n\nĐoạn 2 còn 字.\n\nĐoạn 3.\n\nĐoạn 4.',
+        paragraphs: [],
+        translatedLines: [],
+        status: 'completed',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+
+    const hydrated = hydrateLegacyReviewQueueFromChapters({
+      chapters,
+      glossary: largeGlossary,
+    });
+    expect(hydrated.reviewQueue.map((e) => e.chapterId)).toEqual(['chap-stored-qa', 'chap-han-leak']);
+    expect(hydrated.severeFailedIds).toEqual([]);
+  });
+
+  it('Feature 180: supports chunked async hydration and aborts cleanly mid-flight', async () => {
+    const chapters: Chapter[] = Array.from({ length: 5 }, (_, i) => ({
+      id: `chap_${i}`,
+      title: `Chương ${i + 1}`,
+      sourceText: `第${i + 1}段。`,
+      rawTranslation: i % 2 === 0 ? '' : `Đoạn ${i + 1} sạch.`,
+      polishedTranslation: i % 2 === 0 ? '' : `Đoạn ${i + 1} sạch.`,
+      paragraphs: [],
+      translatedLines: [],
+      status: 'completed',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }));
+
+    const yieldSpy = vi.fn().mockResolvedValue(undefined);
+    const fullResult = await hydrateLegacyReviewQueueFromChaptersAsync({
+      chapters,
+      chunkSize: 2,
+      yieldToMain: yieldSpy,
+      nowIso: '2026-12-16T00:00:00.000Z',
+    });
+    expect(fullResult.completed).toBe(true);
+    expect(yieldSpy).toHaveBeenCalledTimes(2); // chunks: [0..1], [2..3], [4] -> 2 yields
+    expect(fullResult.reviewQueue.map((e) => e.chapterId)).toEqual(['chap_0', 'chap_2', 'chap_4']);
+    expect(fullResult.severeFailedIds).toEqual(['chap_0', 'chap_2', 'chap_4']);
+
+    const controller = new AbortController();
+    const abortYield = vi.fn(async () => {
+      controller.abort();
+    });
+    const abortedResult = await hydrateLegacyReviewQueueFromChaptersAsync({
+      chapters,
+      chunkSize: 2,
+      signal: controller.signal,
+      yieldToMain: abortYield,
+    });
+    expect(abortedResult.completed).toBe(false);
+    expect(abortedResult.reviewQueue).toEqual([]);
+    expect(abortedResult.severeFailedIds).toEqual([]);
   });
 });

@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { StoryProject, GlossaryItem, PendingGlossaryItem, Chapter } from '../types';
+import { StoryProject, GlossaryItem, PendingGlossaryItem, Chapter, ChapterReviewEntry } from '../types';
 import {
     getProjectsFromDB,
     saveProjectToDB,
@@ -13,6 +13,7 @@ import {
     saveCrdtStates,
     getCrdtState,
     saveCrdtState,
+    isProjectInExclusiveSection,
 } from '../services/db';
 import {
     enqueueProjectSave,
@@ -22,10 +23,13 @@ import {
 import { useNotifications } from '../context/NotificationContext';
 import { isHanEquivalent } from '../lib/sinoNormalize';
 import {
-    hydrateLegacyReviewQueueFromChapters,
+    hydrateLegacyReviewQueueFromChaptersAsync,
+    needsChapterLoadForReviewHydration,
     removeReviewEntries,
     sanitizeReviewQueue,
 } from '../services/translation/defectClassifier';
+
+export const LEGACY_REVIEW_HYDRATION_DELAY_MS = 200;
 
 const DEFAULT_PROJECTS: any[] = [
     {
@@ -88,7 +92,8 @@ function normalizeProject(project: any): StoryProject {
     };
 }
 
-export function useProjects() {
+export function useProjects(options?: { legacyHydrationDelayMs?: number }) {
+    const legacyHydrationDelayMs = options?.legacyHydrationDelayMs ?? LEGACY_REVIEW_HYDRATION_DELAY_MS;
     const [projects, setProjectsState] = useState<StoryProject[]>([]);
     const [activeProjectId, setActiveProjectId] = useState<string>('');
     const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -144,28 +149,59 @@ export function useProjects() {
         return projects.find(p => p.id === activeProjectId);
     }, [projects, activeProjectId]);
 
-    const hydratedReviewProjectIdsRef = useRef<Set<string>>(new Set());
+    const activeProjectNeedsReviewHydration = Boolean(
+        activeProject && activeProject.reviewQueue === undefined
+    );
 
     useEffect(() => {
-        if (!activeProject || activeProject.reviewQueue !== undefined) return;
-        if (hydratedReviewProjectIdsRef.current.has(activeProject.id)) return;
-        hydratedReviewProjectIdsRef.current.add(activeProject.id);
+        if (!activeProjectId || !activeProjectNeedsReviewHydration) return;
 
-        let cancelled = false;
-        const targetId = activeProject.id;
+        const controller = new AbortController();
+        const targetId = activeProjectId;
 
-        (async () => {
+        const runHydration = async () => {
             try {
-                const fullChapters = await getChaptersByProjectFromDB(targetId);
-                if (cancelled) return;
+                if (controller.signal.aborted) return;
+                const initialProj = projectsRef.current.find(p => p.id === targetId);
+                if (!initialProj || initialProj.reviewQueue !== undefined) return;
+
+                const needsLoad = needsChapterLoadForReviewHydration(
+                    initialProj.chapters,
+                    initialProj.translationQueueState?.failedIds
+                );
+
+                let reviewQueue: ChapterReviewEntry[] = [];
+                let severeFailedIds: string[] = initialProj.translationQueueState?.failedIds || [];
+
+                if (needsLoad) {
+                    const fullChapters = await getChaptersByProjectFromDB(targetId);
+                    if (controller.signal.aborted) return;
+
+                    const latestBeforeHydrate = projectsRef.current.find(p => p.id === targetId);
+                    if (!latestBeforeHydrate || latestBeforeHydrate.reviewQueue !== undefined) return;
+
+                    const result = await hydrateLegacyReviewQueueFromChaptersAsync({
+                        chapters: fullChapters,
+                        existingFailedIds: latestBeforeHydrate.translationQueueState?.failedIds,
+                        signal: controller.signal,
+                    });
+                    if (controller.signal.aborted || !result.completed) return;
+
+                    reviewQueue = result.reviewQueue;
+                    severeFailedIds = result.severeFailedIds;
+                }
+
+                if (controller.signal.aborted) return;
+                await waitForQueueIdle(targetId);
+                await Promise.resolve();
+
+                if (controller.signal.aborted) return;
+                if (typeof isProjectInExclusiveSection === 'function' && isProjectInExclusiveSection(targetId)) {
+                    return;
+                }
+
                 const latestProj = projectsRef.current.find(p => p.id === targetId);
                 if (!latestProj || latestProj.reviewQueue !== undefined) return;
-
-                const { reviewQueue, severeFailedIds } = hydrateLegacyReviewQueueFromChapters({
-                    chapters: fullChapters,
-                    glossary: latestProj.glossary,
-                    existingFailedIds: latestProj.translationQueueState?.failedIds,
-                });
 
                 const nextQueueState = latestProj.translationQueueState
                     ? {
@@ -181,18 +217,38 @@ export function useProjects() {
                 };
 
                 await enqueueProjectSave(updatedProj);
-                if (cancelled) return;
-                const normalized = normalizeProject(updatedProj);
-                setProjects(prev => prev.map(p => p.id === targetId ? normalized : p));
+
+                // Merge functional chỉ reviewQueue & failedIds để giữ nguyên mọi chỉnh sửa đồng thời
+                setProjects(prev => prev.map(p => {
+                    if (p.id !== targetId || p.reviewQueue !== undefined) return p;
+                    const mergedQueueState = p.translationQueueState
+                        ? {
+                            ...p.translationQueueState,
+                            failedIds: severeFailedIds,
+                        }
+                        : undefined;
+                    return normalizeProject({
+                        ...p,
+                        reviewQueue,
+                        ...(mergedQueueState ? { translationQueueState: mergedQueueState } : {}),
+                    });
+                }));
             } catch (err) {
-                console.warn('[useProjects] Async reviewQueue hydration failed:', err);
+                if (!controller.signal.aborted) {
+                    console.warn('[useProjects] Async reviewQueue hydration failed:', err);
+                }
             }
-        })();
+        };
+
+        const timerId = setTimeout(() => {
+            void runHydration();
+        }, Math.max(0, legacyHydrationDelayMs));
 
         return () => {
-            cancelled = true;
+            clearTimeout(timerId);
+            controller.abort();
         };
-    }, [activeProject, setProjects]);
+    }, [activeProjectId, activeProjectNeedsReviewHydration, legacyHydrationDelayMs, setProjects]);
 
     const handleUpdateProject = useCallback(async (updatedProj: StoryProject) => {
         await enqueueProjectSave(updatedProj);

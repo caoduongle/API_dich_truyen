@@ -89,15 +89,21 @@ export function TabContent({
     autoReviewMaxRounds,
   } = useAIConfigContext();
 
-  const handleSelectProjectAndSwitch = (id: string) => {
-    handleSelectProject(id);
+  const handleSelectProjectAndSwitch = React.useCallback((id: string) => {
+    onClearLoadedChapter();
+    onClearHighlightIntent?.();
+    React.startTransition(() => {
+      handleSelectProject(id);
+    });
     onSwitchTab('translate');
-  };
+  }, [handleSelectProject, onClearLoadedChapter, onClearHighlightIntent, onSwitchTab]);
 
-  const handleCreateProjectAndSwitch = (project: Omit<StoryProject, 'id' | 'createdAt'>) => {
+  const handleCreateProjectAndSwitch = React.useCallback((project: Omit<StoryProject, 'id' | 'createdAt'>) => {
+    onClearLoadedChapter();
+    onClearHighlightIntent?.();
     handleCreateProject(project);
     onSwitchTab('translate');
-  };
+  }, [handleCreateProject, onClearLoadedChapter, onClearHighlightIntent, onSwitchTab]);
 
   return (
     <main id="main-content" tabIndex={-1} className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 outline-none">
@@ -174,6 +180,7 @@ export function TabContent({
                 <ErrorBoundary fallbackTitle="Lỗi phân vùng: Từ Điển Nhân Vật">
                   <MemoGlossaryManager
                     projectId={activeProject.id}
+                    isActive={activeTab === 'glossary'}
                     glossary={activeProject.glossary}
                     pendingGlossary={activeProject.pendingGlossary || EMPTY_PENDING_GLOSSARY}
                     chapters={activeProject.chapters}

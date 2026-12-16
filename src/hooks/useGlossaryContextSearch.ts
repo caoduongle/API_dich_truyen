@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { GlossaryItem, Chapter, ChapterMetadata } from '../types';
 import { getChaptersByProjectFromDB } from '../services/db';
 
@@ -10,20 +10,76 @@ export interface ContextMatchItem {
   paragraphIndex: number;
 }
 
-export function useGlossaryContextSearch(projectId: string, chapters: ChapterMetadata[] = [], _glossary: GlossaryItem[] = []) {
+function buildChaptersLoadKey(projectId: string, chapters: ChapterMetadata[]): string {
+  let latestUpdatedAt = '';
+  let firstId = '';
+  let lastId = '';
+  let nonNotStartedCount = 0;
+  if (chapters.length > 0) {
+    firstId = chapters[0]?.id || '';
+    lastId = chapters[chapters.length - 1]?.id || '';
+    for (let i = 0; i < chapters.length; i++) {
+      const ch = chapters[i];
+      const updatedAt = ch?.updatedAt || '';
+      if (updatedAt > latestUpdatedAt) {
+        latestUpdatedAt = updatedAt;
+      }
+      if (ch && ch.status !== 'not_started') {
+        nonNotStartedCount++;
+      }
+    }
+  }
+  return `${projectId}::${chapters.length}::${nonNotStartedCount}::${firstId}::${lastId}::${latestUpdatedAt}`;
+}
+
+export function useGlossaryContextSearch(
+  projectId: string,
+  chapters: ChapterMetadata[] = [],
+  _glossary: GlossaryItem[] = [],
+  enabled = true
+) {
   const [fullChapters, setFullChapters] = useState<Chapter[]>([]);
   const [searchContextMatches, setSearchContextMatches] = useState<ContextMatchItem[]>([]);
   const [contextFilterType, setContextFilterType] = useState<'all' | 'source' | 'translation'>('all');
 
+  const prevProjectIdRef = useRef<string>(projectId);
+  const loadedKeyRef = useRef<string | null>(null);
+
+  const currentLoadKey = useMemo(
+    () => buildChaptersLoadKey(projectId, chapters),
+    [projectId, chapters]
+  );
+
+  // Xóa ngay dữ liệu chương cũ khi đổi sang bộ truyện khác để tránh rò rỉ giữa các truyện
   useEffect(() => {
-    async function loadFullChapters() {
-      if (projectId) {
-        const full = await getChaptersByProjectFromDB(projectId);
+    if (prevProjectIdRef.current === projectId) return;
+    prevProjectIdRef.current = projectId;
+    loadedKeyRef.current = null;
+    setFullChapters([]);
+    setSearchContextMatches([]);
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!projectId || !enabled) return;
+    if (loadedKeyRef.current === currentLoadKey) return;
+
+    let cancelled = false;
+    getChaptersByProjectFromDB(projectId)
+      .then((full) => {
+        if (cancelled) return;
+        loadedKeyRef.current = currentLoadKey;
         setFullChapters(full);
-      }
-    }
-    loadFullChapters();
-  }, [projectId, chapters]);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.warn('[useGlossaryContextSearch] Lỗi tải danh sách chương:', err);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, currentLoadKey, enabled]);
 
   const findLiveContext = useCallback((chineseTerm: string): Array<{
     chapterTitle: string;

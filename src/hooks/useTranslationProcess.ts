@@ -123,7 +123,8 @@ export function useTranslationProcess({
   useEffect(() => {
     if (activeProject.translationQueueState) {
       const { queueIds, currentIndex, failedIds } = activeProject.translationQueueState;
-      const reconstructedQueue = (activeProject.chapters || []).filter(c => queueIds.includes(c.id));
+      const queueIdSet = new Set(queueIds);
+      const reconstructedQueue = (activeProject.chapters || []).filter(c => queueIdSet.has(c.id));
       if (reconstructedQueue.length > 0) {
         setChaptersQueue(reconstructedQueue);
         setCurrentChapterIndex(currentIndex);

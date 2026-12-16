@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback, useDeferredValue } from 'react';
 import { CharacterGender, CharacterProfile, GlossaryItem, GlossaryType, PendingGlossaryItem, ChapterMetadata, StoryProject } from '../types';
-import { computeGlossaryHealth, GlossaryHealthFilter, normalizeCharacterProfile } from '../lib/glossaryMatch';
+import { computeGlossaryHealth, GlossaryHealthFilter, GlossaryHealthReport, normalizeCharacterProfile } from '../lib/glossaryMatch';
 import { useNotifications } from '../context/NotificationContext';
 import { triggerDownload } from '../utils/download';
 import { analyzeGuidelinesDirect } from '../services/directGlossaryEngine';
@@ -20,8 +20,20 @@ import { useGlossaryContextSearch } from './useGlossaryContextSearch';
 import { formatPendingReason } from '../lib/pendingGlossaryReason';
 import { isHanEquivalent } from '../lib/sinoNormalize';
 
+const EMPTY_HEALTH_REPORT: GlossaryHealthReport = {
+  conflictGroupCount: 0,
+  conflictItemIds: [],
+  missingProfileCharIds: [],
+  incompleteViIds: [],
+  formatIssueIds: [],
+  totalIssueItems: 0,
+};
+
+const EMPTY_GLOSSARY: GlossaryItem[] = [];
+
 export interface UseGlossaryStateProps {
   projectId: string;
+  isActive?: boolean;
   glossary: GlossaryItem[];
   pendingGlossary?: PendingGlossaryItem[];
   chapters?: ChapterMetadata[];
@@ -42,6 +54,7 @@ export interface UseGlossaryStateProps {
 
 export function useGlossaryState({
   projectId,
+  isActive = true,
   glossary,
   pendingGlossary = [],
   chapters = [],
@@ -60,16 +73,8 @@ export function useGlossaryState({
 }: UseGlossaryStateProps) {
   const { showToast } = useNotifications();
 
-  // Custom Hooks
-  const {
-    fullChapters,
-    searchContextMatches,
-    setSearchContextMatches,
-    contextFilterType,
-    setContextFilterType,
-    findLiveContext,
-    scanOccurrences,
-  } = useGlossaryContextSearch(projectId, chapters, glossary);
+  const [selectedItem, setSelectedItem] = useState<GlossaryItem | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
 
   const {
     showDuplicatePanel,
@@ -96,6 +101,18 @@ export function useGlossaryState({
     onDeleteGlossaryItem,
     onMergeGlossaryItems,
   });
+
+  // Chỉ tải toàn bộ chương cho context search khi tab Từ Điển đang mở và thực sự cần ngữ cảnh
+  const shouldLoadContextChapters = isActive && (Boolean(selectedItem) || showDuplicatePanel);
+  const {
+    fullChapters,
+    searchContextMatches,
+    setSearchContextMatches,
+    contextFilterType,
+    setContextFilterType,
+    findLiveContext,
+    scanOccurrences,
+  } = useGlossaryContextSearch(projectId, chapters, glossary, shouldLoadContextChapters);
 
   // Migrate legacy ignored dups if needed
   useEffect(() => {
@@ -136,13 +153,17 @@ export function useGlossaryState({
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
-  const healthReport = useMemo(() => computeGlossaryHealth(glossary), [glossary]);
+  const healthReport = useMemo(
+    () => (isActive ? computeGlossaryHealth(glossary) : EMPTY_HEALTH_REPORT),
+    [glossary, isActive]
+  );
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
   // Tự động dọn danh sách chọn nếu có mục đã bị xóa hoặc từ điển thay đổi
   useEffect(() => {
-    const validIds = new Set(glossary.map((g) => g.id));
     setSelectedIds((prev) => {
+      if (prev.length === 0) return prev;
+      const validIds = new Set(glossary.map((g) => g.id));
       const next = prev.filter((id) => validIds.has(id));
       return next.length === prev.length ? prev : next;
     });
@@ -160,8 +181,6 @@ export function useGlossaryState({
   const [isAnalyzingMd, setIsAnalyzingMd] = useState(false);
   const [importPreview, setImportPreview] = useState<GlossaryImportPreview | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
-  const [selectedItem, setSelectedItem] = useState<GlossaryItem | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
   const mdInputRef = useRef<HTMLInputElement>(null);
 
   const [reviewQueue, setReviewQueue] = useState<Array<GlossaryItem & { reason: string }>>([]);
@@ -169,14 +188,22 @@ export function useGlossaryState({
   const syncedPendingIdsRef = useRef<Set<string>>(new Set());
   const dirtyIdsRef = useRef<Set<string>>(new Set());
 
-  // Reset trạng thái rà soát khi chuyển sang dự án khác
+  // Reset trạng thái rà soát và lựa chọn tạm khi chuyển sang dự án khác
   useEffect(() => {
     if (prevProjectIdRef.current === projectId) return;
     prevProjectIdRef.current = projectId;
     syncedPendingIdsRef.current.clear();
     dirtyIdsRef.current.clear();
     setReviewQueue([]);
-  }, [projectId]);
+    setSelectedItem(null);
+    setEditingId(null);
+    setSelectedIds([]);
+    setHealthFilter('all');
+    setShowDuplicatePanel(false);
+    setShowMergeHanPanel(false);
+    setDuplicateGroups([]);
+    setMergeHanGroups([]);
+  }, [projectId, setDuplicateGroups, setMergeHanGroups, setShowDuplicatePanel, setShowMergeHanPanel]);
 
   // Đồng bộ reviewQueue với toàn bộ pendingGlossary (cả mục trùng lặp và mục nghi AI nhận diện sai)
   useEffect(() => {
@@ -257,13 +284,14 @@ export function useGlossaryState({
       setSearchContextMatches([]);
       return;
     }
+    if (!isActive) return;
     const latestItem = glossary.find(g => g.id === selectedItem.id);
     if (latestItem) {
       scanOccurrences(latestItem);
     } else {
       setSelectedItem(null);
     }
-  }, [selectedItem, fullChapters, glossary, scanOccurrences, setSearchContextMatches]);
+  }, [isActive, selectedItem, fullChapters, glossary, scanOccurrences, setSearchContextMatches]);
 
   const handleAddFormSave = useCallback((fields: { chinese: string; pinyin: string; vietnamese: string; type: GlossaryType; note: string; isPinned?: boolean; characterProfile?: CharacterProfile }, force?: boolean) => {
     const normalizedProfile = fields.type === 'character' ? normalizeCharacterProfile(fields.characterProfile) : undefined;
@@ -693,6 +721,7 @@ export function useGlossaryState({
   }, [healthFilter, healthReport]);
 
   const filteredGlossary = useMemo(() => {
+    if (!isActive) return EMPTY_GLOSSARY;
     const query = deferredSearchTerm.toLowerCase();
     return glossary.filter((item) => {
       if (healthFilterIdSet && !healthFilterIdSet.has(item.id)) {
@@ -722,7 +751,7 @@ export function useGlossaryState({
       }
       return matchesSearch && matchesType && matchesOrigin && matchesDate;
     });
-  }, [glossary, healthFilterIdSet, deferredSearchTerm, selectedType, selectedOrigin, searchDate]);
+  }, [isActive, glossary, healthFilterIdSet, deferredSearchTerm, selectedType, selectedOrigin, searchDate]);
 
   const toggleSelectItem = useCallback((id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));

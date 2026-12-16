@@ -19,6 +19,8 @@ vi.mock('../../services/directGlossaryEngine', () => ({
   analyzeGuidelinesDirect: vi.fn(),
 }));
 
+const mockScanOccurrences = vi.fn();
+
 vi.mock('../useGlossaryContextSearch', () => ({
   useGlossaryContextSearch: () => ({
     fullChapters: [],
@@ -27,7 +29,7 @@ vi.mock('../useGlossaryContextSearch', () => ({
     contextFilterType: 'all',
     setContextFilterType: vi.fn(),
     findLiveContext: vi.fn(),
-    scanOccurrences: vi.fn(),
+    scanOccurrences: mockScanOccurrences,
   }),
 }));
 
@@ -752,5 +754,98 @@ describe('useGlossaryState Pending Review Queue (Feature 176)', () => {
     );
 
     harness.unmount();
+  });
+
+  it('Feature 180: skips computeGlossaryHealth/filteredGlossary when isActive=false and resets transient UI state on projectId change', () => {
+    let latest!: ReturnType<typeof useGlossaryState>;
+    const items: GlossaryItem[] = [
+      { id: 'c1', chinese: '林风', pinyin: 'Lâm Phong', vietnamese: 'Lâm Phong', type: 'character', note: '' },
+      { id: 'inc', chinese: '缺词', pinyin: '', vietnamese: '', type: 'other', note: '' },
+    ];
+
+    function Harness({ projectId, isActive, glossary }: { projectId: string; isActive: boolean; glossary: GlossaryItem[] }) {
+      latest = useGlossaryState({
+        projectId,
+        isActive,
+        glossary,
+        onAddGlossaryItem: vi.fn(),
+        onUpdateGlossaryItem: vi.fn(),
+        onDeleteGlossaryItem: vi.fn(),
+        activeProject: {
+          id: projectId,
+          title: projectId,
+          author: 'Author',
+          description: '',
+          genre: 'Tiên Hiệp',
+          tone: 'Trang nghiêm',
+          glossary,
+          pendingGlossary: [],
+          chapters: [],
+          createdAt: '2026-01-01T00:00:00.000Z',
+          ignoredDuplicatePairs: [],
+        },
+        onUpdateProject: vi.fn(),
+      });
+      return null;
+    }
+
+    const container = document.createElement('div');
+    const root = createRoot(container);
+
+    // Mounted with isActive = false: returns empty healthReport & filteredGlossary
+    act(() => {
+      root.render(React.createElement(Harness, { projectId: 'proj_a', isActive: false, glossary: items }));
+    });
+    expect(latest.healthReport.totalIssueItems).toBe(0);
+    expect(latest.filteredGlossary).toEqual([]);
+
+    // Activate tab -> full healthReport & filteredGlossary computed
+    act(() => {
+      root.render(React.createElement(Harness, { projectId: 'proj_a', isActive: true, glossary: items }));
+    });
+    expect(latest.healthReport.totalIssueItems).toBe(2);
+    expect(latest.filteredGlossary).toHaveLength(2);
+
+    // Mutate transient UI state + duplicate groups, verify hidden tab does NOT run scanOccurrences
+    act(() => {
+      latest.handleSelectItem(items[0]);
+      latest.toggleSelectItem('c1');
+      latest.setHealthFilter('incomplete');
+      latest.startEdit(items[0]);
+      latest.setDuplicateGroups([
+        { groupId: 'dup_1', reason: 'Trùng', items: [items[0], items[1]] },
+      ]);
+      latest.setMergeHanGroups([
+        { groupId: 'merge_1', canonical: '林风', items: [items[0], items[1]] },
+      ]);
+    });
+    expect(latest.selectedItem?.id).toBe('c1');
+    expect(latest.selectedIds).toEqual(['c1']);
+    expect(latest.healthFilter).toBe('incomplete');
+    expect(latest.editingId).toBe('c1');
+    expect(latest.duplicateGroups).toHaveLength(1);
+    expect(latest.mergeHanGroups).toHaveLength(1);
+
+    mockScanOccurrences.mockClear();
+    const updatedItems: GlossaryItem[] = [{ ...items[0], vietnamese: 'Lâm Phong Mới' }, items[1]];
+    act(() => {
+      root.render(React.createElement(Harness, { projectId: 'proj_a', isActive: false, glossary: updatedItems }));
+    });
+    expect(mockScanOccurrences).not.toHaveBeenCalled();
+
+    // Switching projectId clears all transient & panel group state
+    act(() => {
+      root.render(React.createElement(Harness, { projectId: 'proj_b', isActive: true, glossary: [items[0]] }));
+    });
+    expect(latest.selectedItem).toBeNull();
+    expect(latest.editingId).toBeNull();
+    expect(latest.selectedIds).toEqual([]);
+    expect(latest.healthFilter).toBe('all');
+    expect(latest.duplicateGroups).toEqual([]);
+    expect(latest.mergeHanGroups).toEqual([]);
+
+    act(() => {
+      root.unmount();
+    });
   });
 });

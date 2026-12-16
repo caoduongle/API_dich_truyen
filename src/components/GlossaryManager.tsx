@@ -23,6 +23,7 @@ import { useGlossaryState } from '../hooks/useGlossaryState';
 
 interface GlossaryManagerProps {
   projectId: string;
+  isActive?: boolean;
   glossary: GlossaryItem[];
   pendingGlossary?: PendingGlossaryItem[];
   chapters?: ChapterMetadata[];
@@ -43,6 +44,7 @@ interface GlossaryManagerProps {
 
 function GlossaryManager({
   projectId,
+  isActive = true,
   glossary,
   pendingGlossary = [],
   chapters = [],
@@ -142,6 +144,7 @@ function GlossaryManager({
     bulkSetGenderSelected,
   } = useGlossaryState({
     projectId,
+    isActive,
     glossary,
     pendingGlossary,
     chapters,

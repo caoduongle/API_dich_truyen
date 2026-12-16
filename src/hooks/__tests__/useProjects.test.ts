@@ -23,6 +23,7 @@ vi.mock('../../services/db', () => ({
     saveCrdtState: vi.fn(),
     waitForProjectWrites: vi.fn().mockResolvedValue(undefined),
     runInProjectExclusiveSection: vi.fn((_id: string, fn: () => any) => fn()),
+    isProjectInExclusiveSection: vi.fn(() => false),
 }));
 import * as projectStorageQueue from '../../services/projectStorageQueue';
 
