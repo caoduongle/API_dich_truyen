@@ -2,6 +2,12 @@ import { GlossaryItem, GlossaryType } from '../types';
 import type { QualityIssueCategory, QualityIssueSeverity } from '../types/hakoChecker';
 import type { SourceCoverageReport } from '../services/translation/types';
 import { getGenreStyleGuide as resolveGenreStyleGuide, getToneStyleGuide as resolveToneStyleGuide } from '../config/translationStyles';
+import {
+  isChapterTitleLine,
+  extractChapterTitle,
+  separateChapterTitleAndBody,
+  ensureChapterTitlePreserved,
+} from './chapterTitle';
 
 export const ANTI_INJECTION_DEFENSE_DIRECTIVE =
   "[CHỈ THỊ BẢO VỆ AN TOÀN VÀ PHÒNG THỦ DỮ LIỆU ĐẦU VÀO]\n" +
@@ -47,27 +53,12 @@ export function escapeHtml(text: string): string {
 
 export const CHINESE_CHAR_REGEX = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
 export const CHAPTER_TITLE_REGEX = /^(?:Chương|Chapter|Hồi|Quyển|Tập|Thứ\s+\d+\s*chương|第\s*[\d零一二三四五六七八九十百千万]+\s*[章节回卷])/iu;
-/**
- * Kiểm tra xem một dòng văn bản có phải là tiêu đề chương hợp lệ hay không
- */
-export function isChapterTitleLine(line: string): boolean {
-  if (!line || typeof line !== 'string') return false;
-  const trimmed = line.trim();
-  if (!trimmed) return false;
-  return CHAPTER_TITLE_REGEX.test(trimmed);
-}
-
-/**
- * Trích xuất tiêu đề chương từ văn bản (nếu dòng đầu tiên là tiêu đề chương)
- */
-export function extractChapterTitle(text: string): string | null {
-  if (!text || typeof text !== 'string') return null;
-  const lines = text.trim().split('\n').map(l => l.trim()).filter(Boolean);
-  if (lines.length > 0 && isChapterTitleLine(lines[0])) {
-    return lines[0];
-  }
-  return null;
-}
+export {
+  isChapterTitleLine,
+  extractChapterTitle,
+  separateChapterTitleAndBody,
+  ensureChapterTitlePreserved,
+};
 
 /**
  * Đếm số lượng ký tự chữ Hán trong văn bản
@@ -192,55 +183,6 @@ export function validateParagraphParity(
       `PARAGRAPH_STRUCTURE_DIVERGENCE: Cấu trúc đoạn văn bản dịch bị lệch đáng kể (${targetParagraphs} đoạn so với ${refParagraphs} đoạn mốc, lệch ${(divergenceRatio * 100).toFixed(1)}% > ${(maxDivergenceRatio * 100)}%).`
     );
   }
-}
-
-/**
- * Tự động phát hiện và tách dòng nếu tiêu đề chương bị dính liền với câu văn mở đầu
- */
-export function separateChapterTitleAndBody(text: string): string {
-  if (!text || typeof text !== "string") return "";
-  const trimmed = text.trim();
-  const lines = trimmed.split('\n');
-  if (lines.length === 0) return trimmed;
-
-  const firstLine = lines[0].trim();
-
-  // Dò tìm mẫu tiêu đề dính câu mở đầu:
-  const titleSeparationRegex = /^((?:Chương|Chapter|Hồi|Quyển|Tập|Thứ\s+\d+\s*chương|第\s*[\d零一二三四五六七八九十百千万]+\s*[章节回卷])\s*(?:\d+|[IVXLCDM]+|[a-zA-ZÀ-ỹ0-9零一二三四五六七八九十百千万]+)?\s*(?:[:.\-—]\s*[^.!?\n]+)?)([.?!\-])\s+([A-ZÀ-Ỹ0-9"“'‘\p{L}].*)$/u;
-
-  const match = firstLine.match(titleSeparationRegex);
-  if (match) {
-    const detectedTitle = match[1].trim();
-    const firstSentence = match[3].trim();
-    const remainingLines = lines.slice(1);
-    return [detectedTitle, "", firstSentence, ...remainingLines].join('\n');
-  }
-
-  return trimmed;
-}
-
-/**
- * Bảo toàn và khôi phục tiêu đề chương từ bản dịch thô (Phase 1) sang bản chuốt (Phase 2)
- * Nếu Phase 2 bị AI lược bỏ tiêu đề, tự động khôi phục tiêu đề từ Phase 1.
- */
-export function ensureChapterTitlePreserved(rawText: string, polishedText: string): string {
-  if (!rawText || typeof rawText !== 'string') return separateChapterTitleAndBody(polishedText || "");
-  if (!polishedText || typeof polishedText !== 'string') return "";
-
-  const rawTitle = extractChapterTitle(rawText);
-  if (!rawTitle) {
-    return separateChapterTitleAndBody(polishedText);
-  }
-
-  const cleanedPolished = separateChapterTitleAndBody(polishedText).trim();
-  const polishedTitle = extractChapterTitle(cleanedPolished);
-
-  if (!polishedTitle) {
-    // Phase 2 dropped the chapter title -> prepend the raw chapter title from Phase 1
-    return [rawTitle, "", cleanedPolished].join('\n');
-  }
-
-  return cleanedPolished;
 }
 
 export function getGenreStyleGuide(genre: string): string {

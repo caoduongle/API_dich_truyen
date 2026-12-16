@@ -4,7 +4,8 @@
  * trích xuất chữ ký cấu trúc đoạn tuyến tính O(n) và đối chiếu 1-1 với bản raw.
  */
 
-import { countChineseCharacters, isChapterTitleLine } from '../../lib/text';
+import { countChineseCharacters } from '../../lib/text';
+import { isChapterTitleLine } from '../../lib/chapterTitle';
 import { DirectQaCritiqueIssue } from './types';
 
 export type StructureDiscrepancyKind =
@@ -62,13 +63,12 @@ export interface StructureParityReport {
 
 const CJK_PUNCTUATION_CHAR_RE = /[。，、；：？！「」『』（）《》〈〉【】［］＂＇．～…]/g;
 const SCENE_DIVIDER_RE = /^(?:[*=~·—-]\s*){3,}$/;
-const EXTENDED_TITLE_LINE_RE = /^(?:楔子|序章|序幕|番外|尾声|终章|后记|Lời mở đầu|Ngoại truyện|Vĩ thanh|Chương cuối)(?:$|\s|[:.\-—])/iu;
 const ADJACENT_PURE_DIALOGUES_RE = /^"[^"\n]+"(?:\s+"[^"\n]+")+$/;
 
 function isTitleParagraph(line: string): boolean {
   const trimmed = (line || '').trim();
   if (!trimmed) return false;
-  return isChapterTitleLine(trimmed) || EXTENDED_TITLE_LINE_RE.test(trimmed);
+  return isChapterTitleLine(trimmed);
 }
 
 export function isSceneDividerParagraph(line: string): boolean {
@@ -427,9 +427,11 @@ function alignBodyParagraphs(sourceText: string, translatedText: string): {
 } {
   const sourceParas = splitParagraphsPreservingOrder(sourceText);
   const targetParas = splitParagraphsPreservingOrder(translatedText);
+  const srcSplit = splitTitleAndBodyParagraphs(sourceParas);
+  const tgtSplit = splitTitleAndBodyParagraphs(targetParas);
 
-  // Ưu tiên khớp tổng số đoạn 1-1 trước khi trừ offset tiêu đề (tránh phụ thuộc regex tiêu đề)
-  if (sourceParas.length === targetParas.length) {
+  // Ưu tiên khớp tổng số đoạn 1-1 khi không có bất đối xứng tiêu đề giữa nguồn và đích
+  if (sourceParas.length === targetParas.length && srcSplit.hasTitle === tgtSplit.hasTitle) {
     return {
       sourceParas,
       targetParas,
@@ -439,9 +441,6 @@ function alignBodyParagraphs(sourceText: string, translatedText: string): {
       targetOffset: 0,
     };
   }
-
-  const srcSplit = splitTitleAndBodyParagraphs(sourceParas);
-  const tgtSplit = splitTitleAndBodyParagraphs(targetParas);
 
   return {
     sourceParas,

@@ -27,6 +27,7 @@ export function buildChapterHtmlContent(chapter: Chapter, chapterIndex: number):
   const { formattedTitle, cleanBody } = formatChapterForWeb({
     index: chapterIndex,
     chapterTitle: chapter.title,
+    sourceText: chapter.sourceText,
     translatedText: chapter.polishedTranslation || chapter.rawTranslation || '',
   });
 

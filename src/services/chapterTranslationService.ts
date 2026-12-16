@@ -8,7 +8,18 @@ import {
 } from '../utils/aiProviderStorage';
 import { OPENAI_COMPATIBLE_PRESETS } from '../config/aiProviders';
 import { separateChapterTitleAndBody } from '../utils/textCleaner';
-import { getPolishStrategyForRound, calculateTextSimilarity } from '../lib/text';
+import {
+  sanitizePromptInput,
+  getPolishStrategyForRound,
+  calculateTextSimilarity,
+} from '../lib/text';
+import {
+  ensureChapterTitlePreserved,
+  ensureSourceTextIncludesChapterTitle,
+  extractChapterTitle,
+  isCleanVietnameseChapterTitle,
+  stripTitleDecorators,
+} from '../lib/chapterTitle';
 import {
   translateRawDirect,
   polishTranslationDirect,
@@ -235,6 +246,18 @@ export async function executeSingleChapterTranslation({
   const isRawTruncated = hasRawTranslation ? isDraftTruncated(rawCandidate, chapter.sourceText) : true;
   const hasProcessedText = !!(chapter.processedSourceText && chapter.processedSourceText.trim());
 
+  const sanitizedChapterTitle = sanitizePromptInput(chapter.title || '').trim();
+  const effectiveRawSourceText = ensureSourceTextIncludesChapterTitle(
+    chapter.sourceText,
+    sanitizedChapterTitle
+  ).effectiveSourceText;
+  const effectivePhase1Input = hasProcessedText
+    ? ensureSourceTextIncludesChapterTitle(
+        chapter.processedSourceText || '',
+        sanitizedChapterTitle
+      ).effectiveSourceText
+    : effectiveRawSourceText;
+
   let effectiveContinuity = previousChapterContinuity;
   if (!effectiveContinuity && Array.isArray(projectChapters)) {
     const prevId = resolvePreviousChapterId(projectChapters, chapterMeta.id);
@@ -250,7 +273,7 @@ export async function executeSingleChapterTranslation({
     conflicts: glossaryConflicts,
     filteredCount: matchedGlossaryCount,
     totalCount: totalGlossaryCount,
-  } = filterGlossaryForChapter(chapter.sourceText, localGlossary, {
+  } = filterGlossaryForChapter(effectiveRawSourceText, localGlossary, {
     includePinned: getIncludePinnedGlossaryPreference(),
   });
   if (totalGlossaryCount > 0) {
@@ -286,10 +309,11 @@ export async function executeSingleChapterTranslation({
     firstDraft = rawCandidate;
     hasFreshRaw = false;
     rawComplianceIssues = runDeterministicTranslationChecks({
-      sourceText: chapter.sourceText,
+      sourceText: effectiveRawSourceText,
       translatedText: firstDraft,
       glossary: localGlossary,
       includeStructureParity: false,
+      chapterTitle: chapter.title,
     });
   } else {
     if (autoTranslateMode === 'repolish' && hasRawTranslation && isRawTruncated) {
@@ -306,8 +330,8 @@ export async function executeSingleChapterTranslation({
 
     try {
       rawData = await translateRawDirect({
-        text: (hasProcessedText ? chapter.processedSourceText : chapter.sourceText) || '',
-        rawSourceText: chapter.sourceText,
+        text: effectivePhase1Input,
+        rawSourceText: effectiveRawSourceText,
         genre: projState.genre,
         tone: projState.tone,
         description: projState.description,
@@ -359,6 +383,9 @@ export async function executeSingleChapterTranslation({
     }
 
     firstDraft = rawData.rawTranslation || '';
+    if (isCleanVietnameseChapterTitle(sanitizedChapterTitle) && !extractChapterTitle(firstDraft)) {
+      firstDraft = ensureChapterTitlePreserved(stripTitleDecorators(sanitizedChapterTitle), firstDraft);
+    }
     hasFreshRaw = true;
     rawHasPartialFallback = Boolean(rawData.isPartial);
     if (typeof rawData.successKeyIndex === 'number') {
@@ -367,11 +394,12 @@ export async function executeSingleChapterTranslation({
     addLog(`${logPrefix} Đã hoàn thành biểu mẫu dịch thô GĐ1.`, 'success');
 
     rawComplianceIssues = runDeterministicTranslationChecks({
-      sourceText: chapter.sourceText,
+      sourceText: effectiveRawSourceText,
       translatedText: firstDraft,
       glossary: localGlossary,
       isPartialFallback: rawHasPartialFallback,
       includeStructureParity: true,
+      chapterTitle: chapter.title,
     });
     if (rawComplianceIssues.length > 0) {
       addLog(
@@ -385,7 +413,7 @@ export async function executeSingleChapterTranslation({
       const classified = classifyDiscoveredEntitiesForGlossary({
         discoveredEntities: rawData.discoveredEntities,
         existingGlossary: localGlossary,
-        sourceText: chapter.sourceText,
+        sourceText: effectiveRawSourceText,
         chapterTitle: chapter.title,
         chapterId: chapter.id,
         idPrefix: 'auto',
@@ -423,7 +451,7 @@ export async function executeSingleChapterTranslation({
 
     try {
       polishData = await polishTranslationDirect({
-        sourceText: chapter.sourceText,
+        sourceText: effectiveRawSourceText,
         rawTranslation: currentTextToPolish,
         genre: projState.genre,
         tone: projState.tone,
@@ -497,7 +525,7 @@ export async function executeSingleChapterTranslation({
     let effectivePolished = candidatePolished;
     if (polishData.polishedTranslation && previousRoundText) {
       const mergeResult = evaluateAndMergePolishRound({
-        sourceText: chapter.sourceText,
+        sourceText: effectiveRawSourceText,
         previousDraft: previousRoundText,
         candidatePolished,
         glossary: localGlossary,
@@ -548,11 +576,12 @@ export async function executeSingleChapterTranslation({
   }
 
   const postPolishDeterministicIssues = runDeterministicTranslationChecks({
-    sourceText: chapter.sourceText,
+    sourceText: effectiveRawSourceText,
     translatedText: currentTextToPolish,
     glossary: localGlossary,
     isPartialFallback: lastPolishIsPartial,
     includeStructureParity: true,
+    chapterTitle: chapter.title,
   });
   if (postPolishDeterministicIssues.length > 0) {
     addLog(
@@ -568,7 +597,7 @@ export async function executeSingleChapterTranslation({
     addLog(`${logPrefix} [Kiểm duyệt AI] Bắt đầu rà soát thẩm định chất lượng bản dịch...`, 'info');
     try {
       const qaData = await qaCritiqueDirect({
-        sourceText: chapter.sourceText,
+        sourceText: effectiveRawSourceText,
         translatedText: currentTextToPolish,
         genre: projState.genre,
         tone: projState.tone,
@@ -613,7 +642,7 @@ export async function executeSingleChapterTranslation({
           );
           try {
             const repairRes = await repairChapterCriticalIssuesDirect({
-              sourceText: chapter.sourceText,
+              sourceText: effectiveRawSourceText,
               translatedText: currentTextToPolish,
               issues: detectedQaIssues,
               glossary: localGlossary,
@@ -624,6 +653,7 @@ export async function executeSingleChapterTranslation({
               model: selectedModel,
               startKeyIndex: currentKeyIndex,
               signal,
+              chapterTitle: chapter.title,
               onWaitStatus: createWaitLogger('Sửa QA'),
             });
             currentTextToPolish = repairRes.repairedTranslatedText;
@@ -637,7 +667,9 @@ export async function executeSingleChapterTranslation({
                   .join(' | ')
               : '';
             const fixedCount =
-              repairRes.repairedParagraphIndices.length + (repairRes.recoveredOmissionCount ?? 0);
+              repairRes.repairedParagraphIndices.length +
+              (repairRes.recoveredOmissionCount ?? 0) +
+              (repairRes.repairedTitleCount ?? 0);
 
             if (fixedCount > 0) {
               addLog(
@@ -748,6 +780,7 @@ export async function executeSingleChapterTranslation({
     isPartialFallback: hasPartialFallback,
     executionSucceeded: true,
     chapterStatus: updatedFullChapter.status,
+    chapterTitle: chapter.title,
   });
   const reviewEntry = buildChapterReviewEntry({
     chapterId: chapter.id,

@@ -17,11 +17,22 @@ import {
 import { callGeminiDirect } from '../directGeminiClient';
 import type { GeminiWaitStatusInfo } from '../gemini/types';
 import {
+  checkChapterTitleIntegrity,
   hasHanLeakInParagraph,
   mapTranslatedParagraphToSourceWindow,
   runDeterministicTranslationChecks,
   splitNonEmptyParagraphs,
+  TITLE_DEFECT_PREFIX,
 } from './translationValidation';
+import {
+  countHanCharacters,
+  ensureChapterTitlePreserved,
+  extractChapterTitle,
+  isChapterTitleLine,
+  isCleanVietnameseChapterTitle,
+  isPlaceholderChapterTitle,
+  stripTitleDecorators,
+} from '../../lib/chapterTitle';
 import {
   analyzeStructureParity,
   extractParagraphSignature,
@@ -48,6 +59,7 @@ export interface TargetedParagraphRepairParams {
   startKeyIndex?: number;
   signal?: AbortSignal;
   targetIssueIndices?: number[];
+  chapterTitle?: string;
   onWaitStatus?: (info: GeminiWaitStatusInfo) => void;
 }
 
@@ -59,6 +71,7 @@ export interface TargetedParagraphRepairResult {
   rejectionReasons?: Record<number, string>;
   recoveredOmissionCount?: number;
   removedAdditionCount?: number;
+  repairedTitleCount?: number;
   successKeyIndex: number;
 }
 
@@ -71,6 +84,10 @@ interface ParagraphSpan {
 
 interface TargetedRepairAiResponse {
   repairedParagraph: string;
+}
+
+interface TargetedTitleRepairAiResponse {
+  repairedTitle: string;
 }
 
 function isQuotaExhaustedError(err: unknown): boolean {
@@ -94,12 +111,87 @@ function isStructuralCountMismatchIssue(issue: DirectQaCritiqueIssue): boolean {
   );
 }
 
+function isTitleDefectIssue(issue: DirectQaCritiqueIssue): boolean {
+  return (
+    issue.source === 'deterministic' &&
+    Boolean(issue.description?.startsWith(TITLE_DEFECT_PREFIX))
+  );
+}
+
+function hasSubtitleInTitle(cleanTitle: string): boolean {
+  if (!cleanTitle) return false;
+  return /[:\-—–(]/.test(cleanTitle);
+}
+
 function isTargetedRepairResponse(val: unknown): val is TargetedRepairAiResponse {
   return (
     typeof val === 'object' &&
     val !== null &&
     typeof (val as TargetedRepairAiResponse).repairedParagraph === 'string'
   );
+}
+
+function isTargetedTitleRepairResponse(val: unknown): val is TargetedTitleRepairAiResponse {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    typeof (val as TargetedTitleRepairAiResponse).repairedTitle === 'string'
+  );
+}
+
+function buildTargetedTitleRepairPayload(params: {
+  sourceTitle: string;
+  currentTitleOrOpening: string;
+  relevantGlossary: GlossaryItem[];
+  genre: string;
+  tone: string;
+  description?: string;
+}) {
+  const {
+    sourceTitle,
+    currentTitleOrOpening,
+    relevantGlossary,
+    genre,
+    tone,
+    description,
+  } = params;
+
+  const glossaryBlock =
+    relevantGlossary.length > 0
+      ? relevantGlossary
+          .map((g) => `- ${sanitizePromptInput(g.chinese)} -> ${sanitizePromptInput(g.vietnamese)}`)
+          .join('\n')
+      : '(Không có thuật ngữ riêng trong tiêu đề)';
+
+  const systemInstruction =
+    `${LITERARY_TRANSLATION_FRAMING}` +
+    `Bạn là biên tập viên dịch thuật văn học chuyên nghiệp.\n` +
+    `Thể loại: ${genre || 'Tổng quát'}\n` +
+    `Phong cách / Giọng văn: ${tone || 'Tự nhiên'}\n` +
+    `${description ? `Bối cảnh truyện: ${sanitizePromptInput(description.slice(0, 300))}\n` : ''}` +
+    `${getGenreStyleGuide(genre)}\n${getToneStyleGuide(tone)}\n` +
+    `[NHIỆM VỤ BẮT BUỘC]\n` +
+    `Chỉ dịch hoặc khôi phục DUY NHẤT dòng tiêu đề chương sang tiếng Việt thuần túy, trang nhã, 100% không còn chữ Hán. ` +
+    `Không viết thêm nội dung thân truyện, không giải thích, không bọc ký tự trang trí ** hoặc ###.`;
+
+  const prompt =
+    `Hãy dịch DUY NHẤT tiêu đề chương dưới đây sang tiếng Việt chuẩn (ví dụ "Chương X: Tên phụ đề" hoặc nhãn đặc biệt "Lời mở đầu", "Ngoại truyện", "Vĩ thanh"):\n` +
+    `- Tiêu đề gốc cần dịch: "${sanitizePromptInput(sourceTitle).slice(0, 200)}"\n` +
+    `- Ngữ cảnh tham chiếu dòng đầu (CHỈ ĐỌC): "${sanitizePromptInput(currentTitleOrOpening).slice(0, 250)}"\n` +
+    `--- TỪ ĐIỂN ÁP DỤNG ---\n${glossaryBlock}`;
+
+  const schema = {
+    type: 'OBJECT',
+    properties: {
+      repairedTitle: {
+        type: 'STRING',
+        description: 'Chỉ chứa duy nhất một dòng tiêu đề chương tiếng Việt sạch (0 chữ Hán, không chứa nội dung thân truyện).',
+      },
+    },
+    required: ['repairedTitle'],
+  };
+
+  return { systemInstruction, prompt, schema };
 }
 
 /**
@@ -253,6 +345,7 @@ export async function repairChapterCriticalIssuesDirect(
     startKeyIndex = 0,
     signal,
     targetIssueIndices,
+    chapterTitle,
     onWaitStatus,
   } = params;
 
@@ -267,6 +360,7 @@ export async function repairChapterCriticalIssuesDirect(
     (issue, idx) =>
       issue &&
       issue.type === 'omission' &&
+      !isTitleDefectIssue(issue) &&
       issue.severity === 'critical' &&
       !issue.repaired &&
       (!Array.isArray(targetIssueIndices) ||
@@ -277,6 +371,7 @@ export async function repairChapterCriticalIssuesDirect(
     (issue, idx) =>
       issue &&
       issue.type === 'addition' &&
+      !isTitleDefectIssue(issue) &&
       issue.severity === 'critical' &&
       !issue.repaired &&
       (!Array.isArray(targetIssueIndices) ||
@@ -312,12 +407,55 @@ export async function repairChapterCriticalIssuesDirect(
     });
   }
 
-  // Nhóm các lỗi cần sửa theo paragraphIndex (loại trừ các lỗi lệch số đoạn để tránh viết lại nhầm đoạn sạch đầu chương)
+  const initTitleIntegrityIssues = checkChapterTitleIntegrity({
+    sourceText: sourceText || '',
+    translatedText: translatedText || '',
+    chapterTitle,
+  });
+  const line0IsHanTitle =
+    spans.length > 0 && isChapterTitleLine(spans[0].trimmed) && countHanCharacters(spans[0].trimmed) > 0;
+  const hasExplicitSelectedTitleIssue = Array.from(selectedIndices).some((idx) => {
+    const iss = issues[idx];
+    return Boolean(
+      iss &&
+        !iss.repaired &&
+        (isTitleDefectIssue(iss) || (line0IsHanTitle && iss.type === 'raw_leak' && iss.paragraphIndex === 0))
+    );
+  });
+  const isUnscopedRepair = !Array.isArray(targetIssueIndices) || targetIssueIndices.length === 0;
+  const needsTitleRepair =
+    hasExplicitSelectedTitleIssue || (isUnscopedRepair && initTitleIntegrityIssues.length > 0);
+
+  const hasAiCreds = hasActiveAICredentials(apiKeys);
+  const srcTitleSeed = extractChapterTitle(sourceText || '');
+  const metaTitleSeed =
+    chapterTitle && !isPlaceholderChapterTitle(chapterTitle) ? stripTitleDecorators(chapterTitle) : '';
+  const srcHasHanTitle = Boolean(srcTitleSeed && countHanCharacters(srcTitleSeed) > 0);
+  const metaHasSubtitle = Boolean(metaTitleSeed && hasSubtitleInTitle(metaTitleSeed));
+
+  const cleanDeterministicTitle =
+    srcTitleSeed && isCleanVietnameseChapterTitle(srcTitleSeed)
+      ? stripTitleDecorators(srcTitleSeed)
+      : metaTitleSeed &&
+        isCleanVietnameseChapterTitle(metaTitleSeed) &&
+        (!srcHasHanTitle || metaHasSubtitle || !hasAiCreds)
+      ? metaTitleSeed
+      : '';
+  const chineseTitleSeed =
+    srcTitleSeed || metaTitleSeed || (line0IsHanTitle ? spans[0].trimmed : '') || '';
+  const canRepairTitleDeterministically = needsTitleRepair && Boolean(cleanDeterministicTitle);
+
+  // Nhóm các lỗi cần sửa theo paragraphIndex (loại trừ lỗi cấu trúc và lỗi [Tiêu đề chương] để tránh viết đè đoạn thân)
   const issuesByParagraph = new Map<number, Array<{ issueIdx: number; issue: DirectQaCritiqueIssue }>>();
   for (const issueIdx of selectedIndices) {
     const issue = issues[issueIdx];
     if (!issue) continue;
-    if (isStructuralCountMismatchIssue(issue) || (issue.type === 'addition' && hasRepairableAdditions)) {
+    if (
+      isStructuralCountMismatchIssue(issue) ||
+      isTitleDefectIssue(issue) ||
+      (line0IsHanTitle && issue.type === 'raw_leak' && issue.paragraphIndex === 0) ||
+      (issue.type === 'addition' && hasRepairableAdditions)
+    ) {
       continue;
     }
     const pIdx = issue.paragraphIndex;
@@ -329,10 +467,15 @@ export async function repairChapterCriticalIssuesDirect(
     issuesByParagraph.set(pIdx, list);
   }
 
-  const hasAiCreds = hasActiveAICredentials(apiKeys);
+  const hasRepairableTitleIssue =
+    needsTitleRepair && Boolean(cleanDeterministicTitle || (chineseTitleSeed && hasAiCreds));
+
   if (
-    (issuesByParagraph.size === 0 && !hasRecoverableOmissions && !hasRepairableAdditions) ||
-    (!hasAiCreds && !hasRepairableAdditions)
+    (issuesByParagraph.size === 0 &&
+      !hasRecoverableOmissions &&
+      !hasRepairableAdditions &&
+      !hasRepairableTitleIssue) ||
+    (!hasAiCreds && !hasRepairableAdditions && !canRepairTitleDeterministically)
   ) {
     return {
       repairedTranslatedText: translatedText,
@@ -536,6 +679,7 @@ export async function repairChapterCriticalIssuesDirect(
         ({ issue, idx }) =>
           issue &&
           issue.type === 'omission' &&
+          !isTitleDefectIssue(issue) &&
           issue.severity === 'critical' &&
           !issue.repaired &&
           !selectedIndices.has(idx) &&
@@ -882,9 +1026,131 @@ export async function repairChapterCriticalIssuesDirect(
     }
   }
 
+  // Pha sửa riêng tiêu đề (Feature 179 - H3): LUÔN chạy SAU các pha thân bài để giữ đúng offset span
+  let repairedTitleCount = 0;
+  const repairedTitleIssueIndices = new Set<number>();
+  if (needsTitleRepair && !signal?.aborted) {
+    const liveTitleDefects = checkChapterTitleIntegrity({
+      sourceText: sourceText || '',
+      translatedText: repairedTranslatedText,
+      chapterTitle,
+    });
+    const postBodyTitle = extractChapterTitle(repairedTranslatedText);
+    const explicitMissingFallback =
+      liveTitleDefects.length === 0 &&
+      hasExplicitSelectedTitleIssue &&
+      !postBodyTitle &&
+      Boolean(cleanDeterministicTitle);
+
+    if (
+      (liveTitleDefects.length > 0 || explicitMissingFallback) &&
+      (cleanDeterministicTitle || (chineseTitleSeed && hasAiCreds))
+    ) {
+      let resolvedTitle = cleanDeterministicTitle;
+      if (!resolvedTitle && chineseTitleSeed && hasAiCreds) {
+        const safeSeed = sanitizePromptInput(chineseTitleSeed)
+          .replace(/[\r\n]+/g, ' ')
+          .trim()
+          .slice(0, 200);
+        const latestSpansForCtx = scanParagraphSpans(repairedTranslatedText);
+        const { entries: titleGlossary } = filterGlossaryForChapter(safeSeed, glossary || [], {
+          includePinned: getIncludePinnedGlossaryPreference(),
+        });
+        const { systemInstruction, prompt, schema } = buildTargetedTitleRepairPayload({
+          sourceTitle: safeSeed,
+          currentTitleOrOpening: latestSpansForCtx[0]?.trimmed || '',
+          relevantGlossary: titleGlossary,
+          genre,
+          tone,
+          description,
+        });
+        try {
+          const titleResponse = await callGeminiDirect({
+            apiKeys,
+            model,
+            prompt,
+            systemInstruction,
+            schema,
+            temperature: 0.2,
+            startKeyIndex: currentKeyIndex,
+            signal,
+            enableProactivePacing: true,
+            autoWaitForCooldown: true,
+            ...(onWaitStatus ? { onWaitStatus } : {}),
+          });
+          if (typeof titleResponse.successKeyIndex === 'number') {
+            currentKeyIndex = titleResponse.successKeyIndex;
+          }
+          const parsedTitle = parseGeminiStructuredResponse<TargetedTitleRepairAiResponse>(
+            titleResponse.text,
+            {
+              validator: isTargetedTitleRepairResponse,
+              contextName: 'targetedTitleRepair',
+            }
+          );
+          const candidateTitle = stripTitleDecorators(
+            normalizeTranslatedPunctuation(parsedTitle.repairedTitle)
+              .replace(/[\r\n]+/g, ' ')
+              .trim()
+          );
+          if (
+            candidateTitle &&
+            countHanCharacters(candidateTitle) === 0 &&
+            isCleanVietnameseChapterTitle(candidateTitle)
+          ) {
+            resolvedTitle = candidateTitle;
+          }
+        } catch (titleErr: any) {
+          if (titleErr?.name === 'AbortError' || signal?.aborted || isQuotaExhaustedError(titleErr)) {
+            throw titleErr;
+          }
+        }
+      }
+
+      if (resolvedTitle) {
+        const latestSpans = scanParagraphSpans(repairedTranslatedText);
+        const isHanLeakOnTitle = liveTitleDefects[0]?.type === 'raw_leak';
+        if (isHanLeakOnTitle && latestSpans.length > 0 && isChapterTitleLine(latestSpans[0].trimmed)) {
+          repairedTranslatedText =
+            repairedTranslatedText.slice(0, latestSpans[0].start) +
+            resolvedTitle +
+            repairedTranslatedText.slice(latestSpans[0].end);
+          repairedTitleCount = 1;
+        } else if (!isHanLeakOnTitle) {
+          repairedTranslatedText =
+            latestSpans.length > 0
+              ? `${resolvedTitle}\n\n${repairedTranslatedText.trimStart()}`
+              : resolvedTitle;
+          repairedTitleCount = 1;
+        }
+
+        if (repairedTitleCount > 0) {
+          issues.forEach((issue, idx) => {
+            if (!issue || issue.repaired) return;
+            if (isTitleDefectIssue(issue) || (line0IsHanTitle && issue.type === 'raw_leak' && issue.paragraphIndex === 0)) {
+              repairedTitleIssueIndices.add(idx);
+            }
+          });
+        }
+      }
+    }
+  }
+
+  // Bảo vệ tiêu đề sạch vốn có nếu sửa thân bài vô tình làm rơi dòng đầu
+  const initialTitle = extractChapterTitle(translatedText || '');
+  if (initialTitle && countHanCharacters(initialTitle) === 0) {
+    repairedTranslatedText = ensureChapterTitlePreserved(translatedText, repairedTranslatedText);
+  }
+
   const parityRestoredByOmissionRecovery = recoveredOmissionCount > 0 && currentParagraphDelta === 0;
   const parityRestoredByAdditionRepair = removedAdditionCount > 0 && currentParagraphDelta === 0;
   const updatedIssues: DirectQaCritiqueIssue[] = issues.map((issue, idx) => {
+    if (repairedTitleIssueIndices.has(idx)) {
+      return { ...issue, repaired: true };
+    }
+    if (issue && isTitleDefectIssue(issue)) {
+      return { ...issue };
+    }
     if (recoveredOmissionIssueIndices.has(idx)) {
       return { ...issue, repaired: true };
     }
@@ -930,6 +1196,7 @@ export async function repairChapterCriticalIssuesDirect(
     ...(Object.keys(rejectionReasons).length > 0 ? { rejectionReasons } : {}),
     ...(recoveredOmissionCount > 0 ? { recoveredOmissionCount } : {}),
     ...(removedAdditionCount > 0 ? { removedAdditionCount } : {}),
+    ...(repairedTitleCount > 0 ? { repairedTitleCount } : {}),
     successKeyIndex: currentKeyIndex,
   };
 }

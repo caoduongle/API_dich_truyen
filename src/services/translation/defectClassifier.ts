@@ -17,6 +17,7 @@ import {
 } from '../../types';
 import { analyzeStructureParity } from './structureParity';
 import {
+  checkChapterTitleIntegrity,
   hasHanLeakInParagraph,
   runDeterministicTranslationChecks,
   splitNonEmptyParagraphs,
@@ -76,6 +77,7 @@ export interface ClassifyChapterDefectParams {
   executionError?: string;
   executionSucceeded?: boolean;
   chapterStatus?: ChapterStatus;
+  chapterTitle?: string;
 }
 
 /**
@@ -93,6 +95,7 @@ export function classifyChapterDefect(
     executionError,
     executionSucceeded = true,
     chapterStatus,
+    chapterTitle,
   } = params;
 
   const cleanSource = (sourceText || '').trim();
@@ -197,10 +200,22 @@ export function classifyChapterDefect(
     }
   }
 
+  const titleIntegrityIssues =
+    cleanTranslated.length > 0
+      ? checkChapterTitleIntegrity({
+          sourceText: cleanSource,
+          translatedText: cleanTranslated,
+          chapterTitle,
+        })
+      : [];
+
   const isSevere = severeReasons.length > 0;
   const hasDeterministicStructuralOrHanDefects =
     cleanTranslated.length > 0 &&
-    (hanLeakParaIndices.size > 0 || missingBodyCount > 0 || extraBodyCount > 0);
+    (hanLeakParaIndices.size > 0 ||
+      missingBodyCount > 0 ||
+      extraBodyCount > 0 ||
+      titleIntegrityIssues.length > 0);
   const hasLocalDefects =
     unresolvedCriticals.length > 0 || isPartialFallback || hasDeterministicStructuralOrHanDefects;
 
@@ -253,6 +268,18 @@ export function classifyChapterDefect(
   }
   for (const pIdx of hanLeakParaIndices) {
     indexSet.add(pIdx);
+  }
+  if (titleIntegrityIssues.some((t) => t.type === 'omission')) {
+    if (!countMap.has('omission')) {
+      countMap.set('omission', 1);
+    }
+    indexSet.add(0);
+  }
+  if (titleIntegrityIssues.some((t) => t.type === 'raw_leak')) {
+    if (!countMap.has('raw_leak')) {
+      countMap.set('raw_leak', 1);
+    }
+    indexSet.add(0);
   }
 
   const defectCounts: DefectTypeCount[] = Array.from(countMap.entries()).map(([type, count]) => ({
@@ -554,6 +581,7 @@ export function hydrateLegacyReviewQueueFromChapters(params: {
             translatedText: effectiveTranslated,
             glossary,
             includeStructureParity: true,
+            chapterTitle: chap.title,
           })
         : [];
 
@@ -573,6 +601,7 @@ export function hydrateLegacyReviewQueueFromChapters(params: {
       qaIssues: mergedIssues,
       executionSucceeded: !(inLegacyFailed && !effectiveTranslated),
       chapterStatus: chap.status,
+      chapterTitle: chap.title,
     });
 
     if (classification.severity === 'clean') {
@@ -585,6 +614,7 @@ export function hydrateLegacyReviewQueueFromChapters(params: {
           executionSucceeded: false,
           executionError: 'Chương được đánh dấu lỗi từ phiên dịch trước',
           chapterStatus: chap.status,
+          chapterTitle: chap.title,
         });
         const entry = buildChapterReviewEntry({
           chapterId: chap.id,

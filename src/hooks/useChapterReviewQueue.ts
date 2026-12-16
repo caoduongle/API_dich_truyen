@@ -361,12 +361,14 @@ export function useChapterReviewQueue({
         translatedText: effectiveText,
         glossary: latestProj.glossary || [],
         includeStructureParity: true,
+        chapterTitle: chap.title,
       });
       const classification = classifyChapterDefect({
         sourceText: chap.sourceText,
         translatedText: effectiveText,
         qaIssues: detIssues,
         chapterStatus: chap.status,
+        chapterTitle: chap.title,
       });
       const prevEntry = (latestProj.reviewQueue || []).find((e) => e.chapterId === chapterId);
       const nextEntry = buildChapterReviewEntry({
@@ -401,12 +403,14 @@ export function useChapterReviewQueue({
         translatedText: effectiveText,
         glossary: latestProj.glossary || [],
         includeStructureParity: true,
+        chapterTitle: chap.title,
       });
       const classification = classifyChapterDefect({
         sourceText: chap.sourceText,
         translatedText: effectiveText,
         qaIssues: detIssues,
         chapterStatus: chap.status,
+        chapterTitle: chap.title,
       });
       if (classification.severity === 'clean') {
         nextQueue = removeReviewEntries(nextQueue, [entry.chapterId]);

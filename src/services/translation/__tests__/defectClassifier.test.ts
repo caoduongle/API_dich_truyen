@@ -237,4 +237,29 @@ describe('defectClassifier (Feature 178)', () => {
     expect(extraOnly.severity).toBe('local');
     expect(extraOnly.defectSummary).toContain('1 thừa đoạn');
   });
+
+  it('Feature 179 (US3): classifies missing or Han-leaking chapter titles as local even with empty qaIssues', () => {
+    const source5WithBodyOnly = Array.from({ length: 5 }, (_, i) => `第${i + 1}段内容。`).join('\n\n');
+    const cleanBody5 = Array.from({ length: 5 }, (_, i) => `Đoạn thân ${i + 1} sạch sẽ.`).join('\n\n');
+
+    const missingTitle = classifyChapterDefect({
+      sourceText: source5WithBodyOnly,
+      translatedText: cleanBody5,
+      qaIssues: [],
+      chapterTitle: '第二章 罪与罚',
+    });
+    expect(missingTitle.severity).toBe('local');
+    expect(missingTitle.defectSummary).toContain('thiếu đoạn');
+    expect(missingTitle.affectedParagraphIndices).toEqual([0]);
+
+    const hanInTitle = classifyChapterDefect({
+      sourceText: `第二章 罪与罚\n\n${source5WithBodyOnly}`,
+      translatedText: `Chương 2: 罪与罚\n\n${cleanBody5}`,
+      qaIssues: [],
+      chapterTitle: 'Chương 2',
+    });
+    expect(hanInTitle.severity).toBe('local');
+    expect(hanInTitle.defectSummary).toContain('sót chữ Hán');
+    expect(hanInTitle.affectedParagraphIndices).toEqual([0]);
+  });
 });

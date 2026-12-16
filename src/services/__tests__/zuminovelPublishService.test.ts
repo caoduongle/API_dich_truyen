@@ -53,6 +53,21 @@ describe('buildChapterHtmlContent', () => {
       '<p>Đây là đoạn văn đầu tiên.</p><p>Đây là đoạn thứ hai có ký tự &lt; và &gt; cùng dấu &amp;.</p>'
     );
   });
+
+  it('never leaks Chinese characters into published chapter title even when body lacks Vietnamese title and metadata is Chinese', () => {
+    const { title, html } = buildChapterHtmlContent(
+      makeChapter({
+        title: '第二章 罪与罚',
+        sourceText: '第二章 罪与罚\n\n夜色如水。',
+        polishedTranslation: 'Màn đêm như nước chảy.',
+      }),
+      2
+    );
+
+    expect(title).toBe('Chương 2');
+    expect(title).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(html).toBe('<p>Màn đêm như nước chảy.</p>');
+  });
 });
 
 describe('buildCreatePayload / buildUpdatePayload', () => {

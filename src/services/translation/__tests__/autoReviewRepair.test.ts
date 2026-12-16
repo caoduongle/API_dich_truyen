@@ -256,4 +256,50 @@ describe('autoReviewRepair (Feature 178 / US4)', () => {
     });
     expect(quotaOutcome.finalStatus).toBe('quota_exhausted');
   });
+
+  it('Feature 179 (US3): resolves missing chapter title in 1 auto-review round without altering translated body', async () => {
+    const chap = makeChapter({
+      title: '第二章 罪与罚',
+      sourceText: ['夜色降临。', '他推开木门。', '众人大惊。'].join('\n\n'),
+      polishedTranslation: [
+        'Màn đêm buông xuống.',
+        'Hắn đẩy cánh cửa gỗ.',
+        'Mọi người kinh hãi.',
+      ].join('\n\n'),
+      qaIssues: [],
+    });
+
+    const repairSpy = vi
+      .spyOn(targetedRepair, 'repairChapterCriticalIssuesDirect')
+      .mockResolvedValue({
+        repairedTranslatedText: [
+          'Chương 2: Tội và Phạt',
+          'Màn đêm buông xuống.',
+          'Hắn đẩy cánh cửa gỗ.',
+          'Mọi người kinh hãi.',
+        ].join('\n\n'),
+        updatedIssues: [],
+        repairedParagraphIndices: [],
+        rejectedParagraphIndices: [],
+        repairedTitleCount: 1,
+        successKeyIndex: 0,
+      });
+
+    const outcome = await runAutoReviewAndRepairChapter({
+      chapter: chap,
+      glossary: [],
+      genre: 'Tiên Hiệp',
+      tone: 'Trang nghiêm',
+      apiKeys: ['key-1'],
+      model: 'gemini-2.5-flash',
+      enableAiQaCritique: false,
+    });
+
+    expect(repairSpy).toHaveBeenCalledTimes(1);
+    expect(repairSpy.mock.calls[0][0].chapterTitle).toBe('第二章 罪与罚');
+    expect(outcome.finalStatus).toBe('resolved');
+    expect(outcome.roundsExecuted).toBe(1);
+    expect(outcome.totalRepairedSegments).toBe(1);
+    expect(outcome.updatedReviewEntry).toBeNull();
+  });
 });

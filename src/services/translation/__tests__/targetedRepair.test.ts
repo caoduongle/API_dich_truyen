@@ -724,4 +724,146 @@ describe('Targeted Paragraph Repair Service (US4 / FR-016 - FR-025)', () => {
       })
     ).rejects.toThrow('hết hạn mức');
   });
+
+  it('Feature 179 (US3): repairs ONLY missing or Han-leaking chapter title while keeping 100% body untouched (including offline deterministic and combined body+title repair)', async () => {
+    // 1. Offline deterministic repair (0 AI calls when chapterTitle metadata is already clean Vietnamese)
+    vi.restoreAllMocks();
+    vi.spyOn(aiProviderStorage, 'hasActiveAICredentials').mockReturnValue(false);
+    const body1 = 'Cơn gió đêm thổi qua hành lang.';
+    const body2 = 'Hắn khẽ đẩy cửa gỗ bước vào.';
+    const noAiSpy = vi.spyOn(directGeminiClient, 'callGeminiDirect');
+
+    const offlineTitleRes = await repairChapterCriticalIssuesDirect({
+      sourceText: `${'夜风吹过长廊。'}\n\n${'他轻推木门走了进去。'}`,
+      translatedText: `${body1}\n\n${body2}`,
+      issues: [
+        {
+          type: 'omission',
+          severity: 'critical',
+          targetText: body1,
+          description: '[Tiêu đề chương] Thiếu tiêu đề chương tiếng Việt ở đầu bản dịch.',
+          paragraphIndex: 0,
+          source: 'deterministic',
+        },
+      ],
+      glossary: [],
+      genre: 'Huyền Huyễn',
+      tone: 'Chuẩn',
+      apiKeys: [],
+      chapterTitle: 'Chương 2: Tội và Phạt',
+    });
+
+    expect(noAiSpy).not.toHaveBeenCalled();
+    expect(offlineTitleRes.repairedTitleCount).toBe(1);
+    expect(offlineTitleRes.repairedTranslatedText).toBe(`Chương 2: Tội và Phạt\n\n${body1}\n\n${body2}`);
+    expect(offlineTitleRes.updatedIssues[0].repaired).toBe(true);
+
+    // 2. Online AI title translation + simultaneous body paragraph repair (verifies no span offset shift!)
+    vi.spyOn(aiProviderStorage, 'hasActiveAICredentials').mockReturnValue(true);
+    const aiSpy = vi
+      .spyOn(directGeminiClient, 'callGeminiDirect')
+      .mockResolvedValueOnce({
+        text: JSON.stringify({ repairedParagraph: 'Hắn khẽ đẩy cửa gỗ bước vào.' }),
+        successKeyIndex: 0,
+      })
+      .mockResolvedValueOnce({
+        text: JSON.stringify({ repairedTitle: 'Chương 2: Tội và Phạt' }),
+        successKeyIndex: 0,
+      });
+
+    const combinedRes = await repairChapterCriticalIssuesDirect({
+      sourceText: ['夜风吹过长廊。', '他轻推木门走了进去。'].join('\n\n'),
+      translatedText: [body1, 'Hắn khẽ đẩy 门 bước vào.'].join('\n\n'),
+      issues: [
+        {
+          type: 'omission',
+          severity: 'critical',
+          targetText: body1,
+          description: '[Tiêu đề chương] Thiếu tiêu đề chương tiếng Việt ở đầu bản dịch.',
+          paragraphIndex: 0,
+          source: 'deterministic',
+        },
+        {
+          type: 'raw_leak',
+          severity: 'critical',
+          targetText: 'Hắn khẽ đẩy 门 bước vào.',
+          description: 'Đoạn 2 còn sót chữ Hán ("门").',
+          paragraphIndex: 1,
+          source: 'deterministic',
+        },
+      ],
+      glossary: [],
+      genre: 'Huyền Huyễn',
+      tone: 'Chuẩn',
+      apiKeys: ['KEY_1'],
+      chapterTitle: '第二章 罪与罚',
+    });
+
+    expect(aiSpy).toHaveBeenCalledTimes(2);
+    expect(combinedRes.repairedParagraphIndices).toEqual([1]);
+    expect(combinedRes.repairedTitleCount).toBe(1);
+    expect(combinedRes.repairedTranslatedText.split('\n\n')).toEqual([
+      'Chương 2: Tội và Phạt',
+      body1,
+      'Hắn khẽ đẩy cửa gỗ bước vào.',
+    ]);
+    expect(combinedRes.updatedIssues.every((iss) => iss.repaired === true)).toBe(true);
+
+    // 3. ALL_KEYS_EXHAUSTED propagates from AI title repair
+    vi.spyOn(directGeminiClient, 'callGeminiDirect').mockRejectedValue(
+      Object.assign(new Error('Toàn bộ API Key đã hết hạn mức'), { code: 'ALL_KEYS_EXHAUSTED' })
+    );
+    await expect(
+      repairChapterCriticalIssuesDirect({
+        sourceText: '第二章 罪与罚\n\n夜风吹过长廊。',
+        translatedText: `Chương 2: 罪与罚\n\n${body1}`,
+        issues: [],
+        glossary: [],
+        genre: 'Huyền Huyễn',
+        tone: 'Chuẩn',
+        apiKeys: ['KEY_1'],
+        chapterTitle: '第二章 罪与罚',
+      })
+    ).rejects.toThrow('hết hạn mức');
+
+    // 4. Bare metadata chapterTitle ("Chương 2") must NOT short-circuit away the Chinese subtitle when AI key is available
+    vi.restoreAllMocks();
+    vi.spyOn(aiProviderStorage, 'hasActiveAICredentials').mockReturnValue(true);
+    const bareMetaSpy = vi.spyOn(directGeminiClient, 'callGeminiDirect').mockResolvedValue({
+      text: JSON.stringify({ repairedTitle: 'Chương 2: Tội và Phạt' }),
+      successKeyIndex: 0,
+    });
+    const bareMetaRes = await repairChapterCriticalIssuesDirect({
+      sourceText: '第二章 罪与罚\n\n夜风吹过长廊。',
+      translatedText: body1,
+      issues: [],
+      glossary: [],
+      genre: 'Huyền Huyễn',
+      tone: 'Chuẩn',
+      apiKeys: ['KEY_1'],
+      chapterTitle: 'Chương 2',
+    });
+    expect(bareMetaSpy).toHaveBeenCalledTimes(1);
+    expect(bareMetaRes.repairedTitleCount).toBe(1);
+    expect(bareMetaRes.repairedTranslatedText).toBe(`Chương 2: Tội và Phạt\n\n${body1}`);
+
+    // 5. Han-leaking line-0 title is repaired via AI even when sourceText and chapterTitle omit the heading
+    const line0OnlySpy = vi.spyOn(directGeminiClient, 'callGeminiDirect').mockResolvedValue({
+      text: JSON.stringify({ repairedTitle: 'Chương 2: Tội và Phạt' }),
+      successKeyIndex: 0,
+    });
+    const line0OnlyRes = await repairChapterCriticalIssuesDirect({
+      sourceText: '夜风吹过长廊。',
+      translatedText: `Chương 2: 罪与罚\n\n${body1}`,
+      issues: [],
+      glossary: [],
+      genre: 'Huyền Huyễn',
+      tone: 'Chuẩn',
+      apiKeys: ['KEY_1'],
+      chapterTitle: '',
+    });
+    expect(line0OnlySpy).toHaveBeenCalledTimes(2);
+    expect(line0OnlyRes.repairedTitleCount).toBe(1);
+    expect(line0OnlyRes.repairedTranslatedText).toBe(`Chương 2: Tội và Phạt\n\n${body1}`);
+  });
 });

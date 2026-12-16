@@ -111,6 +111,7 @@ export async function runAutoReviewAndRepairChapter(
     translatedText: currentText,
     glossary,
     includeStructureParity: true,
+    chapterTitle: chapter.title,
   });
 
   if (fingerprintChanged) {
@@ -185,6 +186,7 @@ export async function runAutoReviewAndRepairChapter(
     translatedText: currentText,
     qaIssues: workingIssues,
     chapterStatus: chapter.status,
+    chapterTitle: chapter.title,
   });
 
   if (initialClassification.severity === 'clean') {
@@ -246,6 +248,7 @@ export async function runAutoReviewAndRepairChapter(
           sourceText: chapter.sourceText,
           translatedText: currentText,
           qaIssues: workingIssues,
+          chapterTitle: chapter.title,
         }),
         previousEntry: reviewEntry,
         autoRepairAttempts: (reviewEntry?.autoRepairAttempts || 0) + roundsExecuted,
@@ -280,6 +283,7 @@ export async function runAutoReviewAndRepairChapter(
         model,
         startKeyIndex: currentKeyIndex,
         signal,
+        chapterTitle: chapter.title,
         onWaitStatus,
       });
 
@@ -291,7 +295,8 @@ export async function runAutoReviewAndRepairChapter(
       const repairedThisRound =
         repairRes.repairedParagraphIndices.length +
         (repairRes.recoveredOmissionCount ?? 0) +
-        (repairRes.removedAdditionCount ?? 0);
+        (repairRes.removedAdditionCount ?? 0) +
+        (repairRes.repairedTitleCount ?? 0);
 
       const candidateText = repairRes.repairedTranslatedText;
       const postDetIssues = runDeterministicTranslationChecks({
@@ -299,6 +304,7 @@ export async function runAutoReviewAndRepairChapter(
         translatedText: candidateText,
         glossary,
         includeStructureParity: true,
+        chapterTitle: chapter.title,
       });
       const survivingAiIssues = repairRes.updatedIssues.filter(
         (iss) => iss && iss.source === 'ai_critique' && !iss.repaired
@@ -312,6 +318,7 @@ export async function runAutoReviewAndRepairChapter(
         sourceText: chapter.sourceText,
         translatedText: candidateText,
         qaIssues: nextIssues,
+        chapterTitle: chapter.title,
       });
 
       // Không bao giờ chấp nhận bản sửa làm hỏng nặng thành severe
@@ -397,6 +404,7 @@ export async function runAutoReviewAndRepairChapter(
             sourceText: chapter.sourceText,
             translatedText: currentText,
             qaIssues: workingIssues,
+            chapterTitle: chapter.title,
           }),
           previousEntry: reviewEntry,
           autoRepairAttempts: (reviewEntry?.autoRepairAttempts || 0) + roundsExecuted,
@@ -423,6 +431,7 @@ export async function runAutoReviewAndRepairChapter(
             sourceText: chapter.sourceText,
             translatedText: currentText,
             qaIssues: workingIssues,
+            chapterTitle: chapter.title,
           }),
           previousEntry: reviewEntry,
           autoRepairAttempts: (reviewEntry?.autoRepairAttempts || 0) + roundsExecuted,
@@ -450,6 +459,7 @@ export async function runAutoReviewAndRepairChapter(
     sourceText: chapter.sourceText,
     translatedText: currentText,
     qaIssues: workingIssues,
+    chapterTitle: chapter.title,
   });
   const humanReviewEntry = buildChapterReviewEntry({
     chapterId: chapter.id,

@@ -5,7 +5,11 @@ import { getChaptersByProjectFromDB } from '../services/db';
 import { LogEntry } from './useAutoTranslationQueue';
 import { triggerDownload } from '../utils/download';
 import { useNotifications } from '../context/NotificationContext';
-import { buildExportFileContent, formatExportTxtFileName } from '../utils/exportFormatter';
+import {
+  buildExportFileContentWithReport,
+  FallbackChapterNotice,
+  formatExportTxtFileName,
+} from '../utils/exportFormatter';
 
 export interface UseExportFilesProps {
   activeProject: StoryProject;
@@ -95,6 +99,7 @@ export function useExportFiles({
       const cleanTitle = sanitize(proj.title);
 
       const zip = new JSZip();
+      const allFallbackNotices: FallbackChapterNotice[] = [];
 
       for (let chunkIdx = 0; chunkIdx < chaptersChunks.length; chunkIdx++) {
         const chunkMeta = chaptersChunks[chunkIdx];
@@ -108,7 +113,13 @@ export function useExportFiles({
           translatedText: chap.polishedTranslation || chap.rawTranslation || "",
         }));
 
-        const fileContent = buildExportFileContent(formattedInputs, exportMode);
+        const { content: fileContent, fallbackChapters } = buildExportFileContentWithReport(
+          formattedInputs,
+          exportMode
+        );
+        if (fallbackChapters.length > 0) {
+          allFallbackNotices.push(...fallbackChapters);
+        }
 
         const firstChapter = validChunk[0];
         const lastChapter = validChunk[validChunk.length - 1];
@@ -130,13 +141,36 @@ export function useExportFiles({
       triggerDownload(url, zipFilename);
       URL.revokeObjectURL(url);
 
+      if (allFallbackNotices.length > 0) {
+        const preview = allFallbackNotices
+          .slice(0, 4)
+          .map((item) => {
+            const safeOrig = item.originalTitle.replace(/[\r\n]+/g, ' ').trim().slice(0, 60);
+            return safeOrig
+              ? `Ch.${item.index} ("${safeOrig}" → ${item.fallbackTitle})`
+              : `Ch.${item.index} (${item.fallbackTitle})`;
+          })
+          .join(', ');
+        const remainderSuffix =
+          allFallbackNotices.length > 4 ? ` và ${allFallbackNotices.length - 4} chương khác` : '';
+
+        addLog(
+          `[Cảnh báo tiêu đề xuất TXT] Có ${allFallbackNotices.length} chương thiếu tiêu đề tiếng Việt nên đã dùng tiêu đề dự phòng sạch (không chứa chữ Hán): ${preview}${remainderSuffix}.`,
+          'warn'
+        );
+        showToast({
+          message: `Đã xuất TXT kèm tiêu đề dự phòng cho ${allFallbackNotices.length} chương thiếu tiêu đề tiếng Việt (${preview}${remainderSuffix}).`,
+          type: 'warning',
+        });
+      }
+
       addLog("ĐÃ HOÀN TẤT ĐÓNG GÓI VÀ TẢI XUỐNG TỆP .ZIP CHỨA CÁC TỆP .TXT VĂN BẢN CHẤT LƯỢNG CAO!", "success");
     } catch (error: any) {
       addLog(`Lỗi khi xuất tệp: ${error.message || error}`, "error");
     } finally {
       setIsExportingTxt(false);
     }
-  }, [chaptersPerFile, exportScope, exportMode, addLog, exportRangeEnabled, exportRangeStart, exportRangeEnd]);
+  }, [chaptersPerFile, exportScope, exportMode, addLog, showToast, exportRangeEnabled, exportRangeStart, exportRangeEnd]);
 
   return {
     isExportingTxt,

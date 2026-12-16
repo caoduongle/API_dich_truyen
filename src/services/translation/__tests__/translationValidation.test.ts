@@ -216,4 +216,41 @@ describe('classifyTranslationOutcome', () => {
       expect(singleLeakIssues.some((i) => i.type === 'raw_leak' && i.severity === 'critical')).toBe(true);
     });
   });
+
+  describe('checkChapterTitleIntegrity & deduplication (Feature 179 US3)', () => {
+    it('flags missing Vietnamese title and Han-leaking title with [Tiêu đề chương] while deduplicating paragraph-0 raw_leak', async () => {
+      const { checkChapterTitleIntegrity, runDeterministicTranslationChecks, TITLE_DEFECT_PREFIX } =
+        await import('../translationValidation');
+
+      const missingIssues = checkChapterTitleIntegrity({
+        sourceText: 'Đoạn thân 1.',
+        translatedText: 'Đoạn thân một.',
+        chapterTitle: '第二章 罪与罚',
+      });
+      expect(missingIssues).toHaveLength(1);
+      expect(missingIssues[0].type).toBe('omission');
+      expect(missingIssues[0].paragraphIndex).toBe(0);
+      expect(missingIssues[0].description.startsWith(TITLE_DEFECT_PREFIX)).toBe(true);
+
+      // Placeholder metadata never falsely flags missing title
+      const placeholderClean = checkChapterTitleIntegrity({
+        sourceText: 'Đoạn thân 1.',
+        translatedText: 'Đoạn thân một.',
+        chapterTitle: 'Khởi đầu / Phần mở đầu',
+      });
+      expect(placeholderClean).toHaveLength(0);
+
+      // Han leak in title produces ONLY ONE raw_leak issue at paragraphIndex 0 inside runDeterministicTranslationChecks
+      const detHanTitle = runDeterministicTranslationChecks({
+        sourceText: '第二章 罪与罚\n\n他开门。',
+        translatedText: 'Chương 2: 罪与罚\n\nHắn mở cửa.',
+        glossary: [],
+        includeStructureParity: true,
+        chapterTitle: 'Chương 2',
+      });
+      const para0RawLeaks = detHanTitle.filter((i) => i.type === 'raw_leak' && i.paragraphIndex === 0);
+      expect(para0RawLeaks).toHaveLength(1);
+      expect(para0RawLeaks[0].description.startsWith(TITLE_DEFECT_PREFIX)).toBe(true);
+    });
+  });
 });

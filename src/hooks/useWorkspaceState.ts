@@ -34,6 +34,14 @@ import type { QualityIssue } from '../types/hakoChecker';
 import type { UnifiedAuditIssue } from '../types/audit';
 import { analyzeGlossaryDirect } from '../services/directGlossaryEngine';
 import { GLOSSARY_LIMITS } from '../config/constants';
+import { sanitizePromptInput } from '../lib/text';
+import {
+  ensureChapterTitlePreserved,
+  ensureSourceTextIncludesChapterTitle,
+  extractChapterTitle,
+  isCleanVietnameseChapterTitle,
+  stripTitleDecorators,
+} from '../lib/chapterTitle';
 import { hasActiveAICredentials } from '../utils/aiProviderStorage';
 import { useChapterCRDT } from './useChapterCRDT';
 import { googleAuthService } from '../services/googleAuthService';
@@ -685,10 +693,15 @@ export function useWorkspaceState({
     setActiveStage('raw');
 
     try {
+      const sanitizedTitle = sanitizePromptInput(chapterTitle || '').trim();
+      const effectiveSourceText = ensureSourceTextIncludesChapterTitle(
+        sourceText,
+        sanitizedTitle
+      ).effectiveSourceText;
       const continuity = await resolvePreviousChapterContinuity();
       const data = await translateRawDirect({
-        text: sourceText,
-        rawSourceText: sourceText,
+        text: effectiveSourceText,
+        rawSourceText: effectiveSourceText,
         genre: activeProject.genre,
         tone: activeProject.tone,
         description: activeProject.description,
@@ -699,14 +712,18 @@ export function useWorkspaceState({
         ...(continuity ? { continuity } : {}),
       });
 
-      handleRawTranslationChange(data.rawTranslation || "");
+      let rawResult = data.rawTranslation || "";
+      if (isCleanVietnameseChapterTitle(sanitizedTitle) && !extractChapterTitle(rawResult)) {
+        rawResult = ensureChapterTitlePreserved(stripTitleDecorators(sanitizedTitle), rawResult);
+      }
+      handleRawTranslationChange(rawResult);
       crdt.updateMetadata?.({ sourceText, title: chapterTitle });
 
       if (data.discoveredEntities && Array.isArray(data.discoveredEntities) && data.discoveredEntities.length > 0) {
         const { newGlossaryItems, newPendingItems } = classifyDiscoveredEntitiesForGlossary({
           discoveredEntities: data.discoveredEntities,
           existingGlossary: activeProject.glossary,
-          sourceText,
+          sourceText: effectiveSourceText,
           chapterTitle: chapterTitle || "Mặt trận dịch đơn chương",
           chapterId: currentChapterId || undefined,
           idPrefix: 'auto',
@@ -753,11 +770,16 @@ export function useWorkspaceState({
     const currentRound = isRePolish ? 2 : 1;
 
     try {
+      const sanitizedTitle = sanitizePromptInput(chapterTitle || '').trim();
+      const effectiveSourceText = ensureSourceTextIncludesChapterTitle(
+        sourceText,
+        sanitizedTitle
+      ).effectiveSourceText;
       const continuity = await resolvePreviousChapterContinuity();
       const handoffIssues =
         currentRound === 1
           ? runDeterministicTranslationChecks({
-              sourceText,
+              sourceText: effectiveSourceText,
               translatedText: textToPolish,
               glossary: activeProject.glossary,
               includeStructureParity: false,
@@ -766,7 +788,7 @@ export function useWorkspaceState({
             )
           : [];
       const data = await polishTranslationDirect({
-        sourceText: sourceText,
+        sourceText: effectiveSourceText,
         rawTranslation: textToPolish,
         genre: activeProject.genre,
         tone: activeProject.tone,
@@ -785,8 +807,9 @@ export function useWorkspaceState({
 
       let polishedResult = data.polishedTranslation || "";
       if (polishedResult) {
+        polishedResult = ensureChapterTitlePreserved(textToPolish, polishedResult);
         const mergeResult = evaluateAndMergePolishRound({
-          sourceText,
+          sourceText: effectiveSourceText,
           previousDraft: textToPolish,
           candidatePolished: polishedResult,
           glossary: activeProject.glossary,
@@ -815,7 +838,7 @@ export function useWorkspaceState({
         const { newGlossaryItems, newPendingItems } = classifyDiscoveredEntitiesForGlossary({
           discoveredEntities: data.discoveredEntities,
           existingGlossary: activeProject.glossary,
-          sourceText,
+          sourceText: effectiveSourceText,
           chapterTitle: chapterTitle || undefined,
           chapterId: currentChapterId || undefined,
           idPrefix: 'auto_polish',
@@ -878,6 +901,7 @@ export function useWorkspaceState({
         translatedText: polishedTranslation,
         glossary: activeProject.glossary,
         includeStructureParity: true,
+        chapterTitle,
       });
       const issues = mergeAndDeduplicateQaIssues({
         deterministicIssues,
@@ -957,6 +981,7 @@ export function useWorkspaceState({
         apiKeys,
         model: selectedModel,
         startKeyIndex: 0,
+        chapterTitle,
       });
 
       setPolishedTranslation(repairRes.repairedTranslatedText);
@@ -983,6 +1008,7 @@ export function useWorkspaceState({
           translatedText: repairRes.repairedTranslatedText,
           glossary: activeProject.glossary,
           includeStructureParity: true,
+          chapterTitle,
         });
         const mergedForReview = mergeAndDeduplicateQaIssues({
           deterministicIssues: detIssues,
@@ -993,6 +1019,7 @@ export function useWorkspaceState({
           sourceText,
           translatedText: repairRes.repairedTranslatedText,
           qaIssues: mergedForReview,
+          chapterTitle,
         });
         const prevEntry = (activeProject.reviewQueue || []).find((e) => e.chapterId === currentChapterId);
         const reviewEntry = buildChapterReviewEntry({
@@ -1020,9 +1047,17 @@ export function useWorkspaceState({
         }
       }
 
-      if (repairRes.repairedParagraphIndices.length > 0) {
+      const fixedSegmentsTotal =
+        repairRes.repairedParagraphIndices.length +
+        (repairRes.recoveredOmissionCount ?? 0) +
+        (repairRes.removedAdditionCount ?? 0) +
+        (repairRes.repairedTitleCount ?? 0);
+      if (fixedSegmentsTotal > 0) {
         showToast({
-          message: `Đã sửa an toàn ${repairRes.repairedParagraphIndices.length} đoạn lỗi nghiêm trọng.`,
+          message:
+            repairRes.repairedTitleCount && fixedSegmentsTotal === 1
+              ? 'Đã sửa an toàn tiêu đề chương bị thiếu hoặc sót chữ Hán.'
+              : `Đã sửa an toàn ${fixedSegmentsTotal} đoạn/mục lỗi nghiêm trọng.`,
           type: 'success',
         });
       } else {
@@ -1125,11 +1160,13 @@ export function useWorkspaceState({
           translatedText: effectiveText,
           glossary: activeProject.glossary,
           includeStructureParity: true,
+          chapterTitle,
         });
         const classification = classifyChapterDefect({
           sourceText,
           translatedText: effectiveText,
           qaIssues: detIssues,
+          chapterTitle,
         });
         const prevEntry = activeProject.reviewQueue.find((e) => e.chapterId === currentChapterId);
         const reviewEntry = buildChapterReviewEntry({
@@ -1188,6 +1225,7 @@ export function useWorkspaceState({
             translatedText: effectiveTrans,
             glossary: activeProject.glossary,
             includeStructureParity: true,
+            chapterTitle,
           })
         : [];
     const parityDelta =
@@ -1230,6 +1268,7 @@ export function useWorkspaceState({
       translatedText: effectiveTrans,
       qaIssues: mergedQaIssues,
       chapterStatus: result.savedChapter.status,
+      chapterTitle: result.savedChapter.title,
     });
     const prevEntry = (result.updatedProject.reviewQueue || []).find(
       (e) => e.chapterId === result.savedChapter.id

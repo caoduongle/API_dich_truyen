@@ -11,6 +11,12 @@ import {
   validateParagraphParity,
   isChapterTitleLine,
 } from '../../lib/text';
+import {
+  countHanCharacters,
+  extractChapterTitle,
+  isPlaceholderChapterTitle,
+  stripTitleDecorators,
+} from '../../lib/chapterTitle';
 
 import { ChapterMetadata, GlossaryItem } from '../../types';
 import {
@@ -380,6 +386,59 @@ export function checkCharacterPronounConsistency(params: {
   return issues;
 }
 
+export const TITLE_DEFECT_PREFIX = '[Tiêu đề chương]';
+
+/**
+ * Kiểm tra tất định tính toàn vẹn tiêu đề chương (thiếu tiêu đề tiếng Việt hoặc tiêu đề còn chữ Hán).
+ */
+export function checkChapterTitleIntegrity(params: {
+  sourceText: string;
+  translatedText: string;
+  chapterTitle?: string;
+}): DirectQaCritiqueIssue[] {
+  const { sourceText, translatedText, chapterTitle } = params;
+  if (!translatedText || !translatedText.trim()) {
+    return [];
+  }
+
+  const normalizedTrans = separateChapterTitleAndBody(translatedText.trim());
+  const transTitle = extractChapterTitle(normalizedTrans);
+  if (transTitle && countHanCharacters(transTitle) > 0) {
+    return [
+      {
+        type: 'raw_leak',
+        severity: 'critical',
+        targetText: transTitle,
+        description: `${TITLE_DEFECT_PREFIX} Tiêu đề chương còn sót ký tự chữ Hán cần dịch sang tiếng Việt ("${transTitle.slice(0, 60)}").`,
+        paragraphIndex: 0,
+        source: 'deterministic',
+      },
+    ];
+  }
+
+  const sourceTitle = extractChapterTitle(sourceText || '');
+  const cleanMeta = chapterTitle ? stripTitleDecorators(chapterTitle) : '';
+  const expectsTitle =
+    Boolean(sourceTitle) ||
+    (Boolean(cleanMeta) && !isPlaceholderChapterTitle(cleanMeta) && countHanCharacters(cleanMeta) > 0);
+
+  if (!transTitle && expectsTitle) {
+    const firstTransPara = splitNonEmptyParagraphs(normalizedTrans)[0] || '';
+    return [
+      {
+        type: 'omission',
+        severity: 'critical',
+        targetText: firstTransPara,
+        description: `${TITLE_DEFECT_PREFIX} Thiếu tiêu đề chương tiếng Việt ở đầu bản dịch.`,
+        paragraphIndex: 0,
+        source: 'deterministic',
+      },
+    ];
+  }
+
+  return [];
+}
+
 /**
  * Kiểm tra tất định tuân thủ từ điển và nhất quán đại từ nhân vật theo từng đoạn văn (FR-005, FR-009).
  * Nếu isPartialFallback === true, trả về mảng rỗng để tránh báo lỗi giả trên đoạn dùng phiên âm dự phòng.
@@ -390,18 +449,36 @@ export function runDeterministicTranslationChecks(params: {
   glossary: GlossaryItem[];
   isPartialFallback?: boolean;
   includeStructureParity?: boolean;
+  chapterTitle?: string;
 }): DirectQaCritiqueIssue[] {
   if (params.isPartialFallback) {
     return [];
   }
+  const titleIssues =
+    params.includeStructureParity || Boolean(params.chapterTitle)
+      ? checkChapterTitleIntegrity({
+          sourceText: params.sourceText,
+          translatedText: params.translatedText,
+          chapterTitle: params.chapterTitle,
+        })
+      : [];
+
+  const hasTitleRawLeak = titleIssues.some(
+    (t) => t.type === 'raw_leak' && t.paragraphIndex === 0
+  );
+
   const baseIssues = [
     ...checkGlossaryCompliance(params),
     ...checkCharacterPronounConsistency(params),
-  ];
+  ].filter(
+    (iss) => !(hasTitleRawLeak && iss.type === 'raw_leak' && iss.paragraphIndex === 0)
+  );
+
   if (!params.includeStructureParity) {
-    return baseIssues;
+    return [...titleIssues, ...baseIssues];
   }
   return [
+    ...titleIssues,
     ...baseIssues,
     ...checkStructureParityIssues({
       sourceText: params.sourceText,
@@ -651,7 +728,7 @@ export function evaluateAndMergePolishRound(params: {
         return {
           ...round1Report,
           isCatastrophicRollback: false,
-          mergedPolishedText: candidatePolished,
+          mergedPolishedText: ensureChapterTitlePreserved(previousDraft, candidatePolished),
           acceptedParagraphCount: candParas.length,
           revertedParagraphs: [],
         };
@@ -707,6 +784,14 @@ export function evaluateAndMergePolishRound(params: {
       '';
 
     const paraReasons: string[] = [];
+
+    if (
+      i === 0 &&
+      isChapterTitleLine(prevPara) &&
+      (!isChapterTitleLine(candPara) || (countHanChars(prevPara) === 0 && countHanChars(candPara) > 0))
+    ) {
+      paraReasons.push('mất hoặc làm hỏng tiêu đề chương ở đoạn đầu');
+    }
 
     if (srcPara) {
       const prevTermErr = checkGlossaryCompliance({
