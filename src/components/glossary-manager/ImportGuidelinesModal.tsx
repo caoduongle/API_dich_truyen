@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { FileText, UploadCloud, Sparkles, AlertTriangle, CheckCircle2, RotateCcw } from 'lucide-react';
 import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
@@ -43,9 +43,16 @@ export const ImportGuidelinesModal = React.memo(function ImportGuidelinesModal({
   const [strategy, setStrategy] = useState<DuplicateResolutionStrategy>('review');
   const [importMode, setImportMode] = useState<GlossaryImportMode>('append');
 
+  const hasPreview = Boolean(importPreview);
+  useEffect(() => {
+    setImportMode('append');
+    setStrategy('review');
+  }, [isImporting, hasPreview, importPreview?.fileName]);
+
   const handleClose = () => {
     setIsDragging(false);
     setImportMode('append');
+    setStrategy('review');
     resetImportPreview();
     setIsImporting(false);
   };
@@ -77,7 +84,26 @@ export const ImportGuidelinesModal = React.memo(function ImportGuidelinesModal({
 
   const hasConflicts = (importPreview?.conflicts.length ?? 0) > 0;
   const totalParsed = (importPreview?.cleanItems.length ?? 0) + (importPreview?.conflicts.length ?? 0);
-  const allValidCount = importPreview?.allValidItems?.length ?? totalParsed;
+  const systemChineseCount =
+    importPreview?.conflicts.filter((c) => c.conflictKind === 'system_chinese').length ?? 0;
+  const fileDuplicateCount =
+    importPreview?.fileDuplicateCount ??
+    (importPreview?.conflicts.filter((c) => c.conflictKind === 'file_duplicate').length ?? 0);
+  const allValidCount =
+    importPreview?.allValidItems?.length ??
+    (importPreview ? importPreview.cleanItems.length + systemChineseCount : 0);
+  const appendActionableCount = !importPreview
+    ? 0
+    : !hasConflicts
+      ? importPreview.cleanItems.length
+      : strategy === 'skip'
+        ? importPreview.cleanItems.length
+        : strategy === 'overwrite'
+          ? importPreview.cleanItems.length + systemChineseCount
+          : importPreview.cleanItems.length + importPreview.conflicts.length;
+  const isConfirmDisabled = importMode === 'replace_all' ? allValidCount === 0 : appendActionableCount === 0;
+  const thirdMetricLabel = importMode === 'replace_all' ? 'Trùng nội bộ tệp' : 'Trùng chữ Hán';
+  const thirdMetricValue = importMode === 'replace_all' ? fileDuplicateCount : (importPreview?.conflicts.length ?? 0);
 
   const handleConfirmClick = async () => {
     if (!importPreview) return;
@@ -159,11 +185,11 @@ export const ImportGuidelinesModal = React.memo(function ImportGuidelinesModal({
         )}
 
         {importError && !isAnalyzingMd && (
-          <div className="flex items-start gap-2.5 p-3 rounded-[3px] bg-amber-950/40 border border-amber-800/50 text-amber-300 text-xs">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <div className="flex items-start gap-2.5 p-3 rounded-[3px] bg-danger/10 border border-danger/35 text-text-main text-xs">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-danger" />
             <div className="space-y-1">
-              <div className="font-bold">Không thể đọc tệp đã chọn</div>
-              <div className="text-amber-200/90">{importError}</div>
+              <div className="font-bold text-danger">Không thể đọc tệp đã chọn</div>
+              <div className="text-text-main">{importError}</div>
             </div>
           </div>
         )}
@@ -190,19 +216,37 @@ export const ImportGuidelinesModal = React.memo(function ImportGuidelinesModal({
                   <div className="text-sm font-mono font-bold text-text-main">{totalParsed}</div>
                 </div>
                 <div className="p-2 rounded-[2px] bg-parchment border border-parchment-2">
-                  <div className="text-[10px] text-text-muted uppercase">Từ mới hợp lệ</div>
-                  <div className="text-sm font-mono font-bold text-polish">{importPreview.cleanItems.length}</div>
+                  <div className="text-[10px] text-text-muted uppercase">
+                    {importMode === 'replace_all' ? 'Hợp lệ sẽ thay thế' : 'Từ mới hợp lệ'}
+                  </div>
+                  <div className="text-sm font-mono font-bold text-polish">
+                    {importMode === 'replace_all' ? allValidCount : importPreview.cleanItems.length}
+                  </div>
                 </div>
                 <div className="p-2 rounded-[2px] bg-parchment border border-parchment-2">
-                  <div className="text-[10px] text-text-muted uppercase">Trùng / Lặp</div>
-                  <div className="text-sm font-mono font-bold text-amber-300">{importPreview.conflicts.length}</div>
+                  <div className="text-[10px] text-text-muted uppercase">{thirdMetricLabel}</div>
+                  <div
+                    className={cn(
+                      'text-sm font-mono font-bold',
+                      thirdMetricValue > 0 ? 'text-warning' : 'text-text-muted'
+                    )}
+                  >
+                    {thirdMetricValue}
+                  </div>
                 </div>
               </div>
 
-              {(importPreview.skippedRows > 0 || importPreview.warnings.length > 0) && (
-                <div className="p-2.5 rounded-[2px] bg-amber-950/30 border border-amber-800/40 text-amber-300 text-[11px] space-y-1">
+              {(importPreview.skippedRows > 0 || fileDuplicateCount > 0 || importPreview.warnings.length > 0) && (
+                <div className="p-2.5 rounded-[2px] bg-warning/10 border border-warning/35 text-text-main text-[11px] space-y-1">
                   {importPreview.skippedRows > 0 && (
                     <div>Đã bỏ qua {importPreview.skippedRows} dòng thiếu Tiếng Trung hoặc Tiếng Việt.</div>
+                  )}
+                  {fileDuplicateCount > 0 && (
+                    <div>
+                      {importMode === 'replace_all'
+                        ? `Đã tự động gộp ${fileDuplicateCount} dòng trùng cụm chữ Hán ngay trong tệp nhập (giữ lại ${allValidCount} thuật ngữ duy nhất).`
+                        : `Trong đó có ${fileDuplicateCount} dòng trùng cụm chữ Hán ngay trong tệp nhập.`}
+                    </div>
                   )}
                   {importPreview.warnings.map((w, idx) => (
                     <div key={idx}>{w}</div>
@@ -250,17 +294,17 @@ export const ImportGuidelinesModal = React.memo(function ImportGuidelinesModal({
             {importMode === 'replace_all' && (
               <div
                 id="import-replace-all-warning"
-                className="flex items-start gap-2.5 p-3 rounded-[3px] bg-amber-950/40 border border-amber-800/50 text-amber-300 text-xs"
+                className="flex items-start gap-2.5 p-3 rounded-[3px] bg-warning/10 border border-warning/35 text-text-main text-xs"
               >
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-warning" />
                 <div className="space-y-1">
-                  <div className="font-bold">Cảnh báo thay thế toàn bộ từ điển chính</div>
+                  <div className="font-bold text-warning">Cảnh báo thay thế toàn bộ từ điển chính</div>
                   {allValidCount === 0 ? (
-                    <div className="text-amber-200">
+                    <div className="text-text-main">
                       Tệp nhập không có thuật ngữ hợp lệ nào. Hệ thống chặn thay thế để bảo vệ từ điển hiện tại.
                     </div>
                   ) : (
-                    <div className="text-amber-200/90">
+                    <div className="text-text-main">
                       Toàn bộ <strong>{existingGlossaryCount}</strong> thuật ngữ hiện tại sẽ bị thay thế bằng{' '}
                       <strong>{allValidCount}</strong> thuật ngữ hợp lệ từ tệp này. Các mục trong hàng chờ kiểm duyệt
                       vẫn được giữ nguyên.
@@ -273,7 +317,7 @@ export const ImportGuidelinesModal = React.memo(function ImportGuidelinesModal({
             {importMode === 'append' && hasConflicts && (
               <div className="space-y-2">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-text-muted">
-                  Xử lý {importPreview.conflicts.length} mục trùng lặp
+                  Xử lý {importPreview.conflicts.length} mục trùng chữ Hán
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   {[
@@ -309,6 +353,25 @@ export const ImportGuidelinesModal = React.memo(function ImportGuidelinesModal({
                     </button>
                   ))}
                 </div>
+                {strategy === 'overwrite' && fileDuplicateCount > 0 && (
+                  <div className="text-[11px] text-text-muted">
+                    Lưu ý: {fileDuplicateCount} dòng lặp nội bộ tệp sẽ tự động gộp (bỏ qua bản lặp);{' '}
+                    {systemChineseCount} mục trùng từ điển hiện có sẽ được cập nhật.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {importMode === 'append' && appendActionableCount === 0 && (
+              <div
+                id="import-append-empty-notice"
+                className="flex items-start gap-2.5 p-2.5 rounded-[3px] bg-warning/10 border border-warning/35 text-text-main text-[11px]"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-warning" />
+                <span>
+                  Không có thuật ngữ mới nào để áp dụng với lựa chọn hiện tại. Hãy chọn &quot;Ghi đè từ trùng&quot;,
+                  &quot;Rà soát trùng lặp&quot; hoặc chuyển sang &quot;Thay toàn bộ thuật ngữ&quot;.
+                </span>
               </div>
             )}
 
@@ -320,6 +383,7 @@ export const ImportGuidelinesModal = React.memo(function ImportGuidelinesModal({
                   icon={<RotateCcw className="w-3.5 h-3.5" />}
                   onClick={() => {
                     setImportMode('append');
+                    setStrategy('review');
                     resetImportPreview();
                   }}
                 >
@@ -345,7 +409,7 @@ export const ImportGuidelinesModal = React.memo(function ImportGuidelinesModal({
                   id="btn-confirm-import-glossary"
                   variant={importMode === 'replace_all' ? 'danger' : 'primary'}
                   size="sm"
-                  disabled={importMode === 'replace_all' ? allValidCount === 0 : totalParsed === 0}
+                  disabled={isConfirmDisabled}
                   onClick={handleConfirmClick}
                 >
                   {importMode === 'replace_all' ? 'Thay toàn bộ thuật ngữ' : 'Xác nhận nhập từ điển'}

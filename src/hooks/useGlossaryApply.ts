@@ -3,7 +3,7 @@ import { StoryProject, Chapter } from '../types';
 import { saveChaptersToDB, getChaptersByProjectFromDB } from '../services/db';
 import { LogEntry } from './useAutoTranslationQueue';
 import { useNotifications } from '../context/NotificationContext';
-import { countHanChars } from '../lib/glossaryMatch';
+import { substituteGlossaryTermsSafely } from '../lib/glossaryMatch';
 
 export interface UseGlossaryApplyProps {
   activeProject: StoryProject;
@@ -52,30 +52,6 @@ export function useGlossaryApply({
 
     const runApply = async () => {
       try {
-        interface GlossaryForm {
-          form: string;
-          vietnamese: string;
-        }
-
-        const forms: GlossaryForm[] = [];
-        glossary.forEach((item) => {
-          if (!item.vietnamese) return;
-          const allForms = [item.chinese, ...(item.variants || [])].filter(Boolean);
-          allForms.forEach(form => {
-            const clean = form.trim();
-            // Bỏ qua từ đơn 1 ký tự Hán để tránh thay cứng làm vỡ từ ghép tiếng Trung (FR-002)
-            if (clean && countHanChars(clean) >= 2) {
-              forms.push({
-                form: clean,
-                vietnamese: item.vietnamese.trim()
-              });
-            }
-          });
-        });
-
-        // Sort by length of form descending to prioritize longer phrases
-        forms.sort((a, b) => b.form.length - a.form.length);
-
         let scopedChapters = chapters;
         if (applyGlossaryRangeEnabled) {
           const startIdx = Math.max(0, applyGlossaryRangeStart - 1);
@@ -86,51 +62,43 @@ export function useGlossaryApply({
         let totalReplaced = 0;
         let chaptersAffected = 0;
 
-        const glossaryMap = new Map<string, string>();
-        const terms: string[] = [];
-
-        forms.forEach(({ form, vietnamese }) => {
-          if (glossaryMap.has(form)) {
-            console.warn(`Trùng lặp thuật ngữ glossary: "${form}" đã được định nghĩa.`);
-          } else {
-            glossaryMap.set(form, vietnamese);
-            terms.push(form);
-          }
-        });
-
-        let pattern: RegExp | null = null;
-        if (terms.length > 0) {
-          const escapedTerms = terms.map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-          pattern = new RegExp(escapedTerms.join('|'), 'g');
-        }
-
         const dbChapters = await getChaptersByProjectFromDB(projectRef.current.id);
         const chaptersMap = new Map(dbChapters.map(c => [c.id, c]));
         const chaptersToSave: Chapter[] = [];
 
         const updatedChaptersMetadata = await Promise.all(chapters.map(async (chapMeta) => {
-          if (!scopedChapters.includes(chapMeta) || !pattern) {
+          if (!scopedChapters.includes(chapMeta)) {
             return chapMeta;
           }
 
           const fullChap = chaptersMap.get(chapMeta.id);
           if (!fullChap) return chapMeta;
 
-          let result = fullChap.sourceText;
-          const matchedTerms = new Set<string>();
+          const { substitutedText, substitutedTerms } = substituteGlossaryTermsSafely(
+            fullChap.sourceText,
+            glossary,
+            { minHanLength: 2, annotationStyle: 'plain' }
+          );
 
-          result = result.replace(pattern, (match) => {
-            matchedTerms.add(match);
-            return glossaryMap.get(match) || match;
-          });
-
-          const chapReplaced = matchedTerms.size;
+          const chapReplaced = substitutedTerms.length;
           if (chapReplaced > 0) {
             totalReplaced += chapReplaced;
             chaptersAffected++;
             const updatedFull: Chapter = {
               ...fullChap,
-              processedSourceText: result,
+              processedSourceText: substitutedText,
+              updatedAt: new Date().toISOString()
+            };
+            chaptersToSave.push(updatedFull);
+            return {
+              ...chapMeta,
+              updatedAt: updatedFull.updatedAt
+            };
+          }
+          if (fullChap.processedSourceText) {
+            const updatedFull: Chapter = {
+              ...fullChap,
+              processedSourceText: undefined,
               updatedAt: new Date().toISOString()
             };
             chaptersToSave.push(updatedFull);

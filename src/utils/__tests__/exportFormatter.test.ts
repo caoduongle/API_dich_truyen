@@ -294,5 +294,57 @@ describe('exportFormatter - Web and Audio export formatting', () => {
       expect(filename).toBe('Truyen_Chuong_001_AUDIO.txt');
     });
   });
+
+  describe('Feature 182: chapter number healing on export', () => {
+    it('corrects already-saved mismatched chapter number in Web and Audio exports while keeping matching and special titles untouched', () => {
+      const mismatchedWeb = formatChapterForWeb({
+        index: 37,
+        chapterTitle: '第三十七章 迷雾',
+        sourceText: '第三十七章 迷雾\n\n浓雾笼罩。',
+        translatedText: 'Chương mười bảy: Sương mù\n\nSương dày bao phủ.',
+      });
+      expect(mismatchedWeb.formattedTitle).toBe('Chương 37: Sương mù');
+      expect(mismatchedWeb.fullOutput).toBe('*** Chương 37: Sương mù\nSương dày bao phủ.');
+
+      const mismatchedAudio = buildExportFileContent(
+        [
+          {
+            index: 37,
+            chapterTitle: '第三十七章 迷雾',
+            sourceText: '第三十七章 迷雾\n\n浓雾笼罩。',
+            translatedText: 'Chương mười bảy: Sương mù\n\nSương dày bao phủ.',
+          },
+          {
+            index: 17,
+            chapterTitle: '第十七章 约定',
+            sourceText: '第十七章 约定\n\n他们约定。',
+            translatedText: 'Chương mười bảy: Ước hẹn\n\nHọ đã ước hẹn.',
+          },
+          {
+            index: 1,
+            chapterTitle: '序章',
+            sourceText: '序章\n\n夜色渐深。',
+            translatedText: 'Lời mở đầu\n\nĐêm dần sâu.',
+          },
+        ],
+        'audio'
+      );
+      expect(mismatchedAudio).toContain('Chương 37: Sương mù\n\nSương dày bao phủ.');
+      expect(mismatchedAudio).toContain('Chương mười bảy: Ước hẹn\n\nHọ đã ước hẹn.');
+      expect(mismatchedAudio).toContain('Lời mở đầu\n\nĐêm dần sâu.');
+    });
+
+    it('reconciles mismatched number in Step 3 fallback when translated title also leaks Han characters', () => {
+      const res = formatChapterForWeb({
+        index: 27,
+        chapterTitle: '第二十七章 暗夜',
+        sourceText: '第二十七章 暗夜\n\n正文',
+        translatedText: 'Chương mười bảy: 暗夜\n\nNội dung.',
+      });
+      expect(res.formattedTitle).toBe('Chương 27');
+      expect(res.usedFallbackTitle).toBe(true);
+      expect(res.fullOutput).toBe('*** Chương 27\nNội dung.');
+    });
+  });
 });
 

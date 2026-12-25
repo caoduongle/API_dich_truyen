@@ -13,12 +13,13 @@ import {
   MAX_GLOSSARY_IMPORT_FILE_BYTES,
   parseStructuredGlossaryFile,
   prepareFileDeduplicatedItems,
+  sanitizeImportedGlossaryItems,
   serializeGlossary,
+  toCanonicalChineseKey,
 } from '../services/glossaryIO';
 import { useGlossaryDuplicates } from './useGlossaryDuplicates';
 import { useGlossaryContextSearch } from './useGlossaryContextSearch';
 import { formatPendingReason } from '../lib/pendingGlossaryReason';
-import { isHanEquivalent } from '../lib/sinoNormalize';
 
 const EMPTY_HEALTH_REPORT: GlossaryHealthReport = {
   conflictGroupCount: 0,
@@ -356,6 +357,7 @@ export function useGlossaryState({
           return;
         }
         const { cleanItems, conflicts } = analyzeGlossaryImportConflicts(structured.items, glossary);
+        const fileDuplicateCount = conflicts.filter((c) => c.conflictKind === 'file_duplicate').length;
         setImportPreview({
           fileName: file.name,
           mode: 'direct',
@@ -363,6 +365,7 @@ export function useGlossaryState({
           cleanItems,
           conflicts,
           allValidItems: prepareFileDeduplicatedItems(structured.items),
+          fileDuplicateCount,
           skippedRows: structured.skippedRows,
           warnings: structured.warnings,
           rawTextForAiFallback: structured.sourceFormat === 'md' || structured.sourceFormat === 'txt' ? text : undefined,
@@ -379,11 +382,13 @@ export function useGlossaryState({
         );
       }
 
-      const extractedList: Omit<GlossaryItem, 'id'>[] = (data.extractedGlossary || []).map((item) => ({
-        ...item,
-        origin: 'guideline' as const,
-        createdAt: item.createdAt || new Date().toISOString(),
-      }));
+      const extractedList = sanitizeImportedGlossaryItems(
+        (data.extractedGlossary || []).map((item) => ({
+          ...item,
+          origin: 'guideline' as const,
+          createdAt: item.createdAt || new Date().toISOString(),
+        }))
+      );
 
       if (extractedList.length === 0) {
         const msg = 'Không tìm thấy thuật ngữ nào có thể trích xuất từ tệp chỉ dẫn này.';
@@ -393,6 +398,7 @@ export function useGlossaryState({
       }
 
       const { cleanItems, conflicts } = analyzeGlossaryImportConflicts(extractedList, glossary);
+      const fileDuplicateCount = conflicts.filter((c) => c.conflictKind === 'file_duplicate').length;
       setImportPreview({
         fileName: file.name,
         mode: 'ai',
@@ -400,6 +406,7 @@ export function useGlossaryState({
         cleanItems,
         conflicts,
         allValidItems: prepareFileDeduplicatedItems(extractedList),
+        fileDuplicateCount,
         skippedRows: 0,
         warnings,
       });
@@ -430,16 +437,19 @@ export function useGlossaryState({
           `Chỉ ${data.analyzedLength!.toLocaleString()} / ${data.originalLength!.toLocaleString()} ký tự đầu tiên của cẩm nang được phân tích bằng AI.`
         );
       }
-      const extractedList: Omit<GlossaryItem, 'id'>[] = (data.extractedGlossary || []).map((item) => ({
-        ...item,
-        origin: 'guideline' as const,
-        createdAt: item.createdAt || new Date().toISOString(),
-      }));
+      const extractedList = sanitizeImportedGlossaryItems(
+        (data.extractedGlossary || []).map((item) => ({
+          ...item,
+          origin: 'guideline' as const,
+          createdAt: item.createdAt || new Date().toISOString(),
+        }))
+      );
       if (extractedList.length === 0) {
         showToast({ message: 'AI không trích xuất được thêm thuật ngữ nào từ tệp này.', type: 'warning' });
         return;
       }
       const { cleanItems, conflicts } = analyzeGlossaryImportConflicts(extractedList, glossary);
+      const fileDuplicateCount = conflicts.filter((c) => c.conflictKind === 'file_duplicate').length;
       setImportPreview({
         fileName: importPreview.fileName,
         mode: 'ai',
@@ -447,6 +457,7 @@ export function useGlossaryState({
         cleanItems,
         conflicts,
         allValidItems: prepareFileDeduplicatedItems(extractedList),
+        fileDuplicateCount,
         skippedRows: 0,
         warnings,
       });
@@ -519,8 +530,62 @@ export function useGlossaryState({
     let overwrittenCount = 0;
     let reviewCount = 0;
     let skippedConflictCount = 0;
+    let handledAtomically = false;
 
-    if (cleanItems.length > 0) {
+    if (strategy === 'overwrite' && conflicts.length > 0) {
+      const updatesById = new Map<string, GlossaryItem>();
+      conflicts.forEach((c) => {
+        if (c.conflictKind === 'system_chinese' && c.existingId && c.existingItem) {
+          updatesById.set(c.existingId, {
+            ...c.existingItem,
+            pinyin: c.item.pinyin,
+            vietnamese: c.item.vietnamese,
+            type: c.item.type,
+            note: c.item.note,
+            ...(c.item.variants && c.item.variants.length > 0 ? { variants: c.item.variants } : {}),
+            ...(c.item.characterProfile ? { characterProfile: c.item.characterProfile } : {}),
+            ...(c.item.isPinned !== undefined ? { isPinned: c.item.isPinned } : {}),
+            createdAt: c.item.createdAt || c.existingItem.createdAt,
+          });
+        } else {
+          skippedConflictCount++;
+        }
+      });
+
+      overwrittenCount = updatesById.size;
+      if (overwrittenCount > 0 && activeProject && onUpdateProject) {
+        // Atomic merge: combine updated existing entries and newly added cleanItems in ONE save
+        // so onUpdateProject never overwrites freshly added entries from a separate call.
+        const updatedExisting = activeProject.glossary.map((g) => updatesById.get(g.id) ?? g);
+        const existingKeys = new Set<string>();
+        updatedExisting.forEach((g) => {
+          const key = toCanonicalChineseKey(g.chinese);
+          if (key) existingKeys.add(key);
+        });
+
+        const nowBase = Date.now();
+        const newGlossaryItems: GlossaryItem[] = [];
+        cleanItems.forEach((item, idx) => {
+          const key = toCanonicalChineseKey(item.chinese);
+          if (!key || existingKeys.has(key)) return;
+          existingKeys.add(key);
+          newGlossaryItems.push({
+            ...item,
+            id: `glo_md_${nowBase}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
+            origin: item.origin || 'guideline',
+            createdAt: item.createdAt || new Date().toISOString(),
+          });
+        });
+
+        addedCount = newGlossaryItems.length;
+        onUpdateProject({ ...activeProject, glossary: [...newGlossaryItems, ...updatedExisting] });
+        handledAtomically = true;
+      } else if (overwrittenCount > 0) {
+        updatesById.forEach((updated, id) => onUpdateGlossaryItem(id, updated));
+      }
+    }
+
+    if (!handledAtomically && cleanItems.length > 0) {
       if (onAddGlossaryItems) {
         onAddGlossaryItems(cleanItems);
       } else {
@@ -529,39 +594,11 @@ export function useGlossaryState({
       addedCount = cleanItems.length;
     }
 
-    if (conflicts.length > 0) {
+    if (conflicts.length > 0 && strategy !== 'overwrite') {
       if (strategy === 'review') {
         const reviewItems = conflicts.map((c) => c.item);
         setReviewQueue((prev) => [...prev, ...reviewItems]);
         reviewCount = reviewItems.length;
-      } else if (strategy === 'overwrite') {
-        const updatesById = new Map<string, GlossaryItem>();
-        conflicts.forEach((c) => {
-          if (c.conflictKind === 'system_chinese' && c.existingId && c.existingItem) {
-            updatesById.set(c.existingId, {
-              ...c.existingItem,
-              pinyin: c.item.pinyin,
-              vietnamese: c.item.vietnamese,
-              type: c.item.type,
-              note: c.item.note,
-              ...(c.item.variants && c.item.variants.length > 0 ? { variants: c.item.variants } : {}),
-              ...(c.item.characterProfile ? { characterProfile: c.item.characterProfile } : {}),
-              createdAt: c.item.createdAt || c.existingItem.createdAt,
-            });
-          } else {
-            skippedConflictCount++;
-          }
-        });
-
-        overwrittenCount = updatesById.size;
-        if (overwrittenCount > 0) {
-          if (activeProject && onUpdateProject) {
-            const nextGlossary = activeProject.glossary.map((g) => updatesById.get(g.id) ?? g);
-            onUpdateProject({ ...activeProject, glossary: nextGlossary });
-          } else {
-            updatesById.forEach((updated, id) => onUpdateGlossaryItem(id, updated));
-          }
-        }
       } else {
         skippedConflictCount = conflicts.length;
       }
@@ -605,7 +642,8 @@ export function useGlossaryState({
       return;
     }
 
-    const hasHanDuplicate = glossary.some(g => isHanEquivalent(g.chinese, trimmedChinese));
+    const trimmedKey = toCanonicalChineseKey(trimmedChinese);
+    const hasHanDuplicate = Boolean(trimmedKey) && glossary.some(g => toCanonicalChineseKey(g.chinese) === trimmedKey);
     if (hasHanDuplicate) {
       showToast({
         message: `Từ «${trimmedChinese}» đã có trong từ điển chính. Hãy sửa chữ Trung hoặc bấm Loại bỏ.`,

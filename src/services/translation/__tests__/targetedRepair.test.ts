@@ -866,4 +866,64 @@ describe('Targeted Paragraph Repair Service (US4 / FR-016 - FR-025)', () => {
     expect(line0OnlyRes.repairedTitleCount).toBe(1);
     expect(line0OnlyRes.repairedTranslatedText).toBe(`Chương 2: Tội và Phạt\n\n${body1}`);
   });
+
+  it('Feature 182: repairs mismatched chapter number in-place with 0 API calls and no duplicate heading', async () => {
+    const spy = vi.spyOn(directGeminiClient, 'callGeminiDirect');
+    const body = 'Gió đêm lướt qua hành lang dài tĩnh lặng.';
+    const res = await repairChapterCriticalIssuesDirect({
+      sourceText: '第二十七章 暗夜\n\n夜风吹过长廊。',
+      translatedText: `Chương mười bảy: Đêm tối\n\n${body}`,
+      issues: [
+        {
+          type: 'mistranslation',
+          severity: 'critical',
+          targetText: 'Chương mười bảy: Đêm tối',
+          description: '[Tiêu đề chương] Số chương trong bản dịch (17) không khớp nguyên tác (27).',
+          paragraphIndex: 0,
+          source: 'deterministic',
+        },
+      ],
+      glossary: [
+        { id: 'g17', chinese: '十七', pinyin: 'Mười bảy', vietnamese: 'Mười bảy', type: 'character', note: '' },
+      ],
+      genre: 'Linh Dị',
+      tone: 'U ám',
+      apiKeys: [],
+      chapterTitle: '第二十七章 暗夜',
+    });
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(res.repairedTitleCount).toBe(1);
+    expect(res.repairedTranslatedText).toBe(`Chương 27: Đêm tối\n\n${body}`);
+    expect(res.updatedIssues[0].repaired).toBe(true);
+  });
+
+  it('Feature 182: reconciles corrupted clean Vietnamese metadata chapterTitle against sourceText when repairing a missing title offline', async () => {
+    const spy = vi.spyOn(directGeminiClient, 'callGeminiDirect');
+    const body = 'Gió đêm lướt qua hành lang dài tĩnh lặng.';
+    const res = await repairChapterCriticalIssuesDirect({
+      sourceText: '第二十七章 暗夜\n\n夜风吹过长廊。',
+      translatedText: body,
+      issues: [
+        {
+          type: 'omission',
+          severity: 'critical',
+          targetText: body,
+          description: '[Tiêu đề chương] Thiếu tiêu đề chương tiếng Việt ở đầu bản dịch.',
+          paragraphIndex: 0,
+          source: 'deterministic',
+        },
+      ],
+      glossary: [],
+      genre: 'Linh Dị',
+      tone: 'U ám',
+      apiKeys: [],
+      chapterTitle: 'Chương mười bảy: Đêm tối',
+    });
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(res.repairedTitleCount).toBe(1);
+    expect(res.repairedTranslatedText).toBe(`Chương 27: Đêm tối\n\n${body}`);
+    expect(res.updatedIssues[0].repaired).toBe(true);
+  });
 });

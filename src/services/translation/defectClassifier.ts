@@ -280,6 +280,12 @@ export function classifyChapterDefect(
     }
     indexSet.add(0);
   }
+  if (titleIntegrityIssues.some((t) => t.type === 'mistranslation')) {
+    if (!countMap.has('mistranslation')) {
+      countMap.set('mistranslation', 1);
+    }
+    indexSet.add(0);
+  }
 
   const defectCounts: DefectTypeCount[] = Array.from(countMap.entries()).map(([type, count]) => ({
     type,

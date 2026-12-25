@@ -272,9 +272,204 @@ describe('GlossaryManager UI components (Feature 169)', () => {
       />
     );
 
+    act(() => {
+      (document.querySelector('#btn-import-mode-replace_all') as HTMLButtonElement).click();
+    });
+    expect(document.querySelector('#import-replace-all-warning')?.textContent).toContain(
+      'Hệ thống chặn thay thế để bảo vệ từ điển hiện tại.'
+    );
     const confirmBtn = document.querySelector('#btn-confirm-import-glossary') as HTMLButtonElement;
     expect(confirmBtn.disabled).toBe(true);
 
+    view.unmount();
+  });
+
+  it('switches contextual summary metrics between replace_all (400/400/0) and append, explains discrepancies, guards 0 actionable, and resets state', () => {
+    const conflicts400 = Array.from({ length: 400 }, (_, idx) => ({
+      conflictKind: 'system_chinese' as const,
+      existingId: `old_${idx}`,
+      item: {
+        id: `c_${idx}`,
+        chinese: `词${idx}`,
+        pinyin: `tu ${idx}`,
+        vietnamese: `Nghĩa ${idx}`,
+        type: 'term' as const,
+        note: '',
+        reason: 'Trùng từ điển',
+      },
+    }));
+
+    const view = mount(
+      <ImportGuidelinesModal
+        isImporting={true}
+        setIsImporting={vi.fn()}
+        mdFileName="tu-dien.json"
+        isAnalyzingMd={false}
+        mdInputRef={{ current: null }}
+        handleMdImportFileChange={vi.fn()}
+        handleImportFile={vi.fn()}
+        importPreview={{
+          fileName: 'tu-dien.json',
+          mode: 'direct',
+          sourceFormat: 'json',
+          cleanItems: [],
+          conflicts: conflicts400,
+          allValidItems: conflicts400.map((c) => c.item),
+          fileDuplicateCount: 0,
+          skippedRows: 0,
+          warnings: [],
+        }}
+        importError={null}
+        confirmImport={vi.fn()}
+        retryImportWithAi={vi.fn()}
+        resetImportPreview={vi.fn()}
+        existingGlossaryCount={400}
+      />
+    );
+
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain('Từ mới hợp lệ');
+    expect(dialog.textContent).toContain('Trùng chữ Hán');
+    expect(dialog.textContent).toContain('Xử lý 400 mục trùng chữ Hán');
+
+    // Switch to 'skip' strategy -> 0 actionable items must disable confirm button with clear notice
+    const skipBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Bỏ qua từ trùng')
+    ) as HTMLButtonElement;
+    act(() => {
+      skipBtn.click();
+    });
+    expect((document.querySelector('#btn-confirm-import-glossary') as HTMLButtonElement).disabled).toBe(true);
+    expect(document.querySelector('#import-append-empty-notice')).not.toBeNull();
+
+    // Switch to replace_all -> contextual stats must show 400 / 400 / 0 and high-emphasis danger button
+    act(() => {
+      (document.querySelector('#btn-import-mode-replace_all') as HTMLButtonElement).click();
+    });
+    expect(dialog.textContent).toContain('Hợp lệ sẽ thay thế');
+    expect(dialog.textContent).toContain('Trùng nội bộ tệp');
+    expect(dialog.textContent).not.toContain('Từ mới hợp lệ');
+    const confirmReplaceBtn = document.querySelector('#btn-confirm-import-glossary') as HTMLButtonElement;
+    expect(confirmReplaceBtn.disabled).toBe(false);
+    expect(confirmReplaceBtn.className).toContain('bg-danger');
+    expect(confirmReplaceBtn.className).toContain('text-white');
+    expect(dialog.innerHTML).not.toContain('bg-amber-950');
+    expect(dialog.innerHTML).not.toContain('text-amber-300');
+
+    // Verify fallback calculation when allValidItems and fileDuplicateCount are omitted + discrepancy text
+    view.rerender(
+      <ImportGuidelinesModal
+        isImporting={true}
+        setIsImporting={vi.fn()}
+        mdFileName="dup.json"
+        isAnalyzingMd={false}
+        mdInputRef={{ current: null }}
+        handleMdImportFileChange={vi.fn()}
+        handleImportFile={vi.fn()}
+        importPreview={{
+          fileName: 'dup.json',
+          mode: 'direct',
+          sourceFormat: 'json',
+          cleanItems: [{ chinese: '新词', pinyin: 'Tân', vietnamese: 'Mới', type: 'term', note: '' }],
+          conflicts: [
+            {
+              conflictKind: 'system_chinese',
+              existingId: 'old_1',
+              item: { id: 'c1', chinese: '旧词', pinyin: 'Cũ', vietnamese: 'Cũ', type: 'term', note: '', reason: '' },
+            },
+            {
+              conflictKind: 'file_duplicate',
+              item: { id: 'c2', chinese: '旧词', pinyin: 'Cũ', vietnamese: 'Cũ', type: 'term', note: '', reason: '' },
+            },
+          ],
+          skippedRows: 2,
+          warnings: [],
+        }}
+        importError={null}
+        confirmImport={vi.fn()}
+        retryImportWithAi={vi.fn()}
+        resetImportPreview={vi.fn()}
+        existingGlossaryCount={10}
+      />
+    );
+
+    // After switching fileName, importMode must reset back to 'append' and strategy to 'review'
+    expect(dialog.textContent).toContain('Từ mới hợp lệ');
+    expect(dialog.textContent).toContain('Đã bỏ qua 2 dòng thiếu Tiếng Trung hoặc Tiếng Việt.');
+    expect(dialog.textContent).toContain('Trong đó có 1 dòng trùng cụm chữ Hán ngay trong tệp nhập.');
+
+    act(() => {
+      (document.querySelector('#btn-import-mode-replace_all') as HTMLButtonElement).click();
+    });
+    expect(dialog.textContent).toContain('Đã tự động gộp 1 dòng trùng cụm chữ Hán ngay trong tệp nhập (giữ lại 2 thuật ngữ duy nhất).');
+
+    // Close and reopen -> must reset back to append mode
+    view.rerender(
+      <ImportGuidelinesModal
+        isImporting={false}
+        setIsImporting={vi.fn()}
+        mdFileName="dup.json"
+        isAnalyzingMd={false}
+        mdInputRef={{ current: null }}
+        handleMdImportFileChange={vi.fn()}
+        handleImportFile={vi.fn()}
+        importPreview={null}
+        importError={null}
+        confirmImport={vi.fn()}
+        retryImportWithAi={vi.fn()}
+        resetImportPreview={vi.fn()}
+        existingGlossaryCount={10}
+      />
+    );
+    view.rerender(
+      <ImportGuidelinesModal
+        isImporting={true}
+        setIsImporting={vi.fn()}
+        mdFileName="dup.json"
+        isAnalyzingMd={false}
+        mdInputRef={{ current: null }}
+        handleMdImportFileChange={vi.fn()}
+        handleImportFile={vi.fn()}
+        importPreview={{
+          fileName: 'dup.json',
+          mode: 'direct',
+          sourceFormat: 'json',
+          cleanItems: [{ chinese: '新词', pinyin: 'Tân', vietnamese: 'Mới', type: 'term', note: '' }],
+          conflicts: [],
+          skippedRows: 0,
+          warnings: [],
+        }}
+        importError={null}
+        confirmImport={vi.fn()}
+        retryImportWithAi={vi.fn()}
+        resetImportPreview={vi.fn()}
+        existingGlossaryCount={10}
+      />
+    );
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Từ mới hợp lệ');
+    expect(document.querySelector('#import-replace-all-warning')).toBeNull();
+
+    view.unmount();
+  });
+
+  it('renders GlossaryBulkActionBar danger delete button with high-emphasis styling', () => {
+    const view = mount(
+      <GlossaryBulkActionBar
+        selectedCount={1}
+        totalFilteredCount={5}
+        selectedCharacterCount={0}
+        onSelectAllFiltered={vi.fn()}
+        onClearSelection={vi.fn()}
+        onBulkPin={vi.fn()}
+        onBulkUnpin={vi.fn()}
+        onBulkChangeType={vi.fn()}
+        onBulkChangeGender={vi.fn()}
+        onBulkDelete={vi.fn()}
+      />
+    );
+    const bulkDeleteBtn = view.container.querySelector('#btn-bulk-delete') as HTMLButtonElement;
+    expect(bulkDeleteBtn.className).toContain('bg-danger');
+    expect(bulkDeleteBtn.className).toContain('text-white');
     view.unmount();
   });
 

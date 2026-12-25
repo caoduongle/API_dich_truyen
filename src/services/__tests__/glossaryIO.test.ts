@@ -9,7 +9,9 @@ import {
   parseMarkdownGlossaryTables,
   parseStructuredGlossaryFile,
   prepareFileDeduplicatedItems,
+  sanitizeImportedGlossaryItems,
   serializeGlossary,
+  toCanonicalChineseKey,
 } from '../glossaryIO';
 import { GlossaryItem } from '../../types';
 
@@ -185,7 +187,7 @@ describe('analyzeGlossaryImportConflicts', () => {
     },
   ];
 
-  it('detects Traditional/Simplified Chinese match, Vietnamese match, and internal duplicates', () => {
+  it('detects Traditional/Simplified Chinese match and internal duplicates while preserving distinct Chinese sharing Vietnamese meaning', () => {
     const incoming = [
       { chinese: '蕭炎', pinyin: 'Tiêu Viêm', vietnamese: 'Tiêu Viêm (mới)', type: 'character' as const, note: 'New' },
       { chinese: '新词', pinyin: 'Tân Từ', vietnamese: 'Viêm Đế', type: 'term' as const, note: '' },
@@ -194,14 +196,72 @@ describe('analyzeGlossaryImportConflicts', () => {
     ];
 
     const { cleanItems, conflicts } = analyzeGlossaryImportConflicts(incoming, existing);
-    expect(cleanItems).toHaveLength(1);
-    expect(cleanItems[0].chinese).toBe('药老');
+    expect(cleanItems).toHaveLength(2);
+    expect(cleanItems.map((i) => i.chinese)).toEqual(['新词', '药老']);
 
-    expect(conflicts).toHaveLength(3);
+    expect(conflicts).toHaveLength(2);
     expect(conflicts[0].conflictKind).toBe('system_chinese');
     expect(conflicts[0].existingId).toBe('glo_1');
-    expect(conflicts[1].conflictKind).toBe('system_vietnamese');
-    expect(conflicts[2].conflictKind).toBe('file_duplicate');
+    expect(conflicts[1].conflictKind).toBe('file_duplicate');
+  });
+
+  it('preserves all 4 distinct-Chinese same-Vietnamese pairs and deduplicates internal whitespace/repeats cleanly', () => {
+    const synonymPairs = [
+      { chinese: '地狱火霰弹枪', pinyin: 'Địa Ngục Hỏa', vietnamese: 'Súng shotgun Địa Ngục Hỏa', type: 'term' as const, note: '' },
+      { chinese: '地狱火散弹枪', pinyin: 'Địa Ngục Hỏa', vietnamese: 'Súng shotgun Địa Ngục Hỏa', type: 'term' as const, note: 'đồng bộ RAW' },
+      { chinese: '陈怡欣', pinyin: 'Trần Di Hân', vietnamese: 'Trần Di Hân', type: 'character' as const, note: '' },
+      { chinese: '陈欣怡', pinyin: 'Trần Di Hân', vietnamese: 'Trần Di Hân', type: 'character' as const, note: 'lỗi gõ đảo' },
+      { chinese: '猫脸老太太', pinyin: 'Bà lão mặt mèo', vietnamese: 'Bà lão mặt mèo', type: 'character' as const, note: '' },
+      { chinese: '猫脸老太', pinyin: 'Bà lão mặt mèo', vietnamese: 'Bà lão mặt mèo', type: 'character' as const, note: 'rút gọn' },
+      { chinese: '燕回鸿', pinyin: 'Yến Hồi Hồng', vietnamese: 'Yến Hồi Hồng', type: 'character' as const, note: '' },
+      { chinese: '烟灰后果', pinyin: 'Yến Hồi Hồng', vietnamese: 'Yến Hồi Hồng', type: 'character' as const, note: 'lỗi gõ RAW' },
+    ];
+
+    const analysis = analyzeGlossaryImportConflicts(synonymPairs, []);
+    expect(analysis.cleanItems).toHaveLength(8);
+    expect(analysis.conflicts).toHaveLength(0);
+
+    const prepared = prepareFileDeduplicatedItems(synonymPairs);
+    expect(prepared).toHaveLength(8);
+
+    const replaced = mergeImportedGlossaryForProject(existing, synonymPairs, 'replace');
+    expect(replaced).toHaveLength(8);
+
+    const merged = mergeImportedGlossaryForProject(existing, synonymPairs, 'merge');
+    expect(merged).toHaveLength(existing.length + 8);
+  });
+
+  it('partitions repeated in-file rows matching existing glossary as 1 system_chinese + remaining file_duplicate', () => {
+    const incoming = [
+      { chinese: '萧炎', pinyin: 'Tiêu Viêm', vietnamese: 'Tiêu Viêm v1', type: 'character' as const, note: '' },
+      { chinese: '蕭炎', pinyin: 'Tiêu Viêm', vietnamese: 'Tiêu Viêm v2', type: 'character' as const, note: '' },
+      { chinese: '陈 怡欣', pinyin: 'Trần Di Hân', vietnamese: 'Trần Di Hân', type: 'character' as const, note: '' },
+      { chinese: '陈怡欣', pinyin: 'Trần Di Hân', vietnamese: 'Trần Di Hân', type: 'character' as const, note: '' },
+    ];
+
+    expect(toCanonicalChineseKey('陈 怡欣')).toBe(toCanonicalChineseKey('陈怡欣'));
+    const { cleanItems, conflicts } = analyzeGlossaryImportConflicts(incoming, existing);
+    const systemChineseCount = conflicts.filter((c) => c.conflictKind === 'system_chinese').length;
+    const fileDuplicateCount = conflicts.filter((c) => c.conflictKind === 'file_duplicate').length;
+    const allValid = prepareFileDeduplicatedItems(incoming);
+
+    expect(cleanItems).toHaveLength(1);
+    expect(systemChineseCount).toBe(1);
+    expect(fileDuplicateCount).toBe(2);
+    expect(allValid).toHaveLength(cleanItems.length + systemChineseCount);
+    expect(allValid).toHaveLength(incoming.length - fileDuplicateCount);
+  });
+
+  it('sanitizes AI/incoming items consistently via sanitizeImportedGlossaryItems', () => {
+    const raw: any[] = [
+      { chinese: ' 新词 ', vietnamese: ' Từ mới ', type: 'invalid_type', unexpected: 'drop', __proto__: { bad: 1 } },
+      { chinese: '', vietnamese: 'Bỏ qua' },
+    ];
+    const sanitized = sanitizeImportedGlossaryItems(raw);
+    expect(sanitized).toHaveLength(1);
+    expect(sanitized[0]).toMatchObject({ chinese: '新词', vietnamese: 'Từ mới', type: 'other' });
+    expect((sanitized[0] as any).unexpected).toBeUndefined();
+    expect(({} as any).bad).toBeUndefined();
   });
 });
 

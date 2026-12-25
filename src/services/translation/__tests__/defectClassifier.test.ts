@@ -384,4 +384,17 @@ describe('defectClassifier (Feature 178)', () => {
     expect(abortedResult.reviewQueue).toEqual([]);
     expect(abortedResult.severeFailedIds).toEqual([]);
   });
+
+  it('Feature 182: classifies chapter-number mismatch title defect as local mistranslation at paragraph 0', () => {
+    const mismatch = classifyChapterDefect({
+      sourceText: '第二十七章 暗夜\n\n夜风吹过。',
+      translatedText: 'Chương mười bảy: Đêm tối\n\nGió đêm thổi qua.',
+      qaIssues: [],
+      chapterTitle: '第二十七章 暗夜',
+    });
+    expect(mismatch.severity).toBe('local');
+    expect(mismatch.affectedParagraphIndices).toEqual([0]);
+    expect(mismatch.defectCounts.some((d) => d.type === 'mistranslation' && d.count === 1)).toBe(true);
+    expect(mismatch.defectSummary).not.toBe('lỗi kiểm duyệt');
+  });
 });

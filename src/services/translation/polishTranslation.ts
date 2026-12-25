@@ -22,6 +22,7 @@ import {
   verifySourceCoverage,
 } from '../../lib/text';
 import { validateAndSnapBackEntities } from '../../lib/sinoNormalize';
+import { ensureChapterNumberMatchesSource } from '../../lib/chapterTitle';
 import {
   DirectPolishTranslationParams,
   DirectPolishTranslationResult,
@@ -197,6 +198,10 @@ export async function callPolishDirectCore(
     params.continuity?.previousTranslationTail
   );
   finalPolishedTranslation = ensureChapterTitlePreserved(rawTranslation, finalPolishedTranslation);
+  finalPolishedTranslation = ensureChapterNumberMatchesSource(
+    sourceText || rawTranslation,
+    finalPolishedTranslation
+  );
   finalPolishedTranslation = normalizeTranslatedPunctuation(finalPolishedTranslation);
   const alignRef =
     countParagraphs(sourceText) === countParagraphs(rawTranslation)
@@ -317,7 +322,10 @@ export async function polishWithContentSplitDirect(
       }
 
       const combined = polishedChunks.map((c) => c.trim()).filter(Boolean).join('\n\n').trim();
-      const formatted = ensureChapterTitlePreserved(rawTranslation, combined);
+      const formatted = ensureChapterNumberMatchesSource(
+        sourceText || rawTranslation,
+        ensureChapterTitlePreserved(rawTranslation, combined)
+      );
       preSplitTelemetry.executionDurationMs = Date.now() - callStartTime;
 
       return {
@@ -356,7 +364,10 @@ export async function polishWithContentSplitDirect(
       terminalTelemetry.executionDurationMs = Date.now() - callStartTime;
 
       return {
-        polishedTranslation: rawTranslation,
+        polishedTranslation: ensureChapterNumberMatchesSource(
+          sourceText || rawTranslation,
+          rawTranslation
+        ),
         discoveredEntities: [],
         successKeyIndex: startKeyIndex,
         isPartial: true,
@@ -376,7 +387,10 @@ export async function polishWithContentSplitDirect(
       fallbackTel.executionDurationMs = Date.now() - callStartTime;
 
       return {
-        polishedTranslation: rawTranslation,
+        polishedTranslation: ensureChapterNumberMatchesSource(
+          sourceText || rawTranslation,
+          rawTranslation
+        ),
         discoveredEntities: [],
         successKeyIndex: startKeyIndex,
         isPartial: true,
@@ -492,7 +506,10 @@ export async function polishWithContentSplitDirect(
     const combinedEntities = results.flatMap((r) => r.discoveredEntities || []);
     const lastSuccessKey = results.findLast((r) => !r.isPartial)?.successKeyIndex ?? results[results.length - 1].successKeyIndex;
 
-    const formattedPolished = ensureChapterTitlePreserved(rawTranslation, combinedPolished);
+    const formattedPolished = ensureChapterNumberMatchesSource(
+      sourceText || rawTranslation,
+      ensureChapterTitlePreserved(rawTranslation, combinedPolished)
+    );
 
     let accumulatedTelemetry = createEmptyTelemetry();
     accumulatedTelemetry = recordSplitEvent(accumulatedTelemetry, {

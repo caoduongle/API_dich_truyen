@@ -170,4 +170,126 @@ describe('Feature 179 US1: Chapter title preservation during translation & multi
     expect(merged.mergedPolishedText?.startsWith('Chương 2: Tội và Phạt')).toBe(true);
     expect(merged.mergedPolishedText).toContain('Đêm tối giáng xuống.');
   });
+
+  it('Feature 182: preserves Chương 27/37/127 with glossary 十七 -> Mười bảy even when stale processedSourceText is corrupted', async () => {
+    const chapter: Chapter = {
+      id: 'chap-27-stale',
+      title: '第二十七章 暗夜',
+      sourceText: '第二十七章 暗夜\n\n他今年二十七岁。',
+      processedSourceText: '第二Mười bảy章 暗夜\n\n他今年二Mười bảy岁。',
+      rawTranslation: '',
+      polishedTranslation: '',
+      paragraphs: [],
+      translatedLines: [],
+      status: 'not_started',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const glossary: GlossaryItem[] = [
+      { id: 'g-17', chinese: '十七', pinyin: 'Mười bảy', vietnamese: 'Mười bảy', type: 'character', note: '' },
+    ];
+
+    vi.spyOn(db, 'getChapterFromDB').mockResolvedValue(chapter);
+    const saveSpy = vi.spyOn(db, 'saveChapterToDB').mockResolvedValue(undefined);
+    const rawSpy = vi.spyOn(directEngine, 'translateRawDirect').mockResolvedValue({
+      rawTranslation: 'Chương mười bảy: Đêm tối\n\nHắn năm nay 27 tuổi.',
+      discoveredEntities: [],
+      successKeyIndex: 0,
+    });
+    vi.spyOn(directEngine, 'polishTranslationDirect').mockResolvedValue({
+      polishedTranslation: 'Chương mười bảy: Đêm tối\n\nHắn năm nay vừa tròn hai mươi bảy tuổi.',
+      discoveredEntities: [],
+      successKeyIndex: 0,
+    });
+
+    const addLog = vi.fn();
+    const res = await executeSingleChapterTranslation({
+      chapterMeta: {
+        id: chapter.id,
+        title: chapter.title,
+        status: chapter.status,
+        createdAt: chapter.createdAt,
+        updatedAt: chapter.updatedAt,
+      },
+      glossarySnapshot: glossary,
+      signal: new AbortController().signal,
+      logPrefix: '[1/1]',
+      startKeyIndex: 0,
+      projState: { genre: 'Linh Dị', tone: 'U ám', description: '' },
+      apiKeys: ['key-1'],
+      selectedModel: 'gemini-2.5-flash',
+      polishCycles: 1,
+      autoTranslateMode: 'from_scratch',
+      additionalInstructions: '',
+      isExtractionDuringTranslationEnabled: false,
+      enableAiQaCritique: false,
+      enableSegmentTranslation: false,
+      addLog,
+    });
+
+    expect(res.success).toBe(true);
+    // Corrupted processedSourceText header must be bypassed so Phase 1 receives clean sourceText
+    expect(rawSpy.mock.calls[0][0].text).toBe(chapter.sourceText);
+    // Glossary term 十七 must NOT match inside 第二十七章 or 二十七岁
+    expect(addLog).toHaveBeenCalledWith(expect.stringContaining('Khớp 0/1 mục'), 'info');
+    const saved = saveSpy.mock.calls[0][0];
+    expect(saved.rawTranslation).toBe('Chương 27: Đêm tối\n\nHắn năm nay 27 tuổi.');
+    expect(saved.polishedTranslation).toBe('Chương 27: Đêm tối\n\nHắn năm nay vừa tròn hai mươi bảy tuổi.');
+  });
+
+  it('Feature 182: reconciles mismatched chapter number when reusing rawTranslation in repolish mode', async () => {
+    const chapter: Chapter = {
+      id: 'chap-27-repolish',
+      title: '第二十七章 暗夜',
+      sourceText: '第二十七章 暗夜\n\n他今年二十七岁。',
+      rawTranslation: 'Chương mười bảy: Đêm tối\n\nHắn năm nay 27 tuổi.',
+      polishedTranslation: '',
+      paragraphs: [],
+      translatedLines: [],
+      status: 'in_progress',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    vi.spyOn(db, 'getChapterFromDB').mockResolvedValue(chapter);
+    const saveSpy = vi.spyOn(db, 'saveChapterToDB').mockResolvedValue(undefined);
+    const rawSpy = vi.spyOn(directEngine, 'translateRawDirect');
+    const polishSpy = vi.spyOn(directEngine, 'polishTranslationDirect').mockResolvedValue({
+      polishedTranslation: 'Chương 27: Đêm tối\n\nHắn năm nay vừa tròn 27 tuổi.',
+      discoveredEntities: [],
+      successKeyIndex: 0,
+    });
+
+    const res = await executeSingleChapterTranslation({
+      chapterMeta: {
+        id: chapter.id,
+        title: chapter.title,
+        status: chapter.status,
+        createdAt: chapter.createdAt,
+        updatedAt: chapter.updatedAt,
+      },
+      glossarySnapshot: [],
+      signal: new AbortController().signal,
+      logPrefix: '[1/1]',
+      startKeyIndex: 0,
+      projState: { genre: 'Linh Dị', tone: 'U ám', description: '' },
+      apiKeys: ['key-1'],
+      selectedModel: 'gemini-2.5-flash',
+      polishCycles: 1,
+      autoTranslateMode: 'repolish',
+      additionalInstructions: '',
+      isExtractionDuringTranslationEnabled: false,
+      enableAiQaCritique: false,
+      enableSegmentTranslation: false,
+      addLog: vi.fn(),
+    });
+
+    expect(res.success).toBe(true);
+    expect(rawSpy).not.toHaveBeenCalled();
+    expect(polishSpy).toHaveBeenCalledTimes(1);
+    expect(polishSpy.mock.calls[0][0].rawTranslation.startsWith('Chương 27: Đêm tối')).toBe(true);
+    const saved = saveSpy.mock.calls[0][0];
+    expect(saved.rawTranslation.startsWith('Chương 27: Đêm tối')).toBe(true);
+    expect(saved.polishedTranslation.startsWith('Chương 27: Đêm tối')).toBe(true);
+  });
 });

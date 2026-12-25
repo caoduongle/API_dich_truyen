@@ -36,6 +36,7 @@ import { analyzeGlossaryDirect } from '../services/directGlossaryEngine';
 import { GLOSSARY_LIMITS } from '../config/constants';
 import { sanitizePromptInput } from '../lib/text';
 import {
+  ensureChapterNumberMatchesSource,
   ensureChapterTitlePreserved,
   ensureSourceTextIncludesChapterTitle,
   extractChapterTitle,
@@ -716,6 +717,7 @@ export function useWorkspaceState({
       if (isCleanVietnameseChapterTitle(sanitizedTitle) && !extractChapterTitle(rawResult)) {
         rawResult = ensureChapterTitlePreserved(stripTitleDecorators(sanitizedTitle), rawResult);
       }
+      rawResult = ensureChapterNumberMatchesSource(effectiveSourceText, rawResult, sanitizedTitle);
       handleRawTranslationChange(rawResult);
       crdt.updateMetadata?.({ sourceText, title: chapterTitle });
 
@@ -829,6 +831,11 @@ export function useWorkspaceState({
           });
         }
         polishedResult = mergeResult.mergedPolishedText || polishedResult;
+        polishedResult = ensureChapterNumberMatchesSource(
+          effectiveSourceText,
+          polishedResult,
+          sanitizedTitle
+        );
       }
 
       handlePolishedTranslationChange(polishedResult);

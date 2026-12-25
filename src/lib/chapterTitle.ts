@@ -23,6 +23,11 @@ export interface SourceTitleInjectionResult {
   sourceTitle: string | null;
 }
 
+export interface ChapterNumberPrefixSpan {
+  start: number;
+  end: number;
+}
+
 const HAN_CHAR_G_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
 const INVISIBLE_PROMPT_CHARS_RE =
   /[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u2060-\u2064\u206A-\u206F]/g;
@@ -42,10 +47,10 @@ const PLACEHOLDER_TITLES_RE =
   /^(?:khởi\s+đầu\s*\/\s*phần\s+mở\s+đầu|phần\s+\d+|chương\s+không\s+tên|không\s+tiêu\s+đề|untitled)$/iu;
 
 const NUMBER_TOKEN_SRC =
-  '(?:\\d+|[IVXLCDM]+|một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười|trăm|ngàn|vạn|nhất|nhị|tam|tứ|ngũ|lục|thất|bát|cửu|thập|[\\d零〇一二三四五六七八九十百千万兩萬壹贰叁貳參肆伍陆陸柒捌玖拾佰仟]+)';
+  '(?:\\d+|[IVXLCDM]+|một|hai|ba|bốn|năm|sáu|bảy|bẩy|tám|chín|mười|trăm|nghìn|ngàn|vạn|nhất|nhị|tam|tứ|ngũ|lục|thất|bát|cửu|thập|[\\d零〇一二三四五六七八九十百千万兩萬壹贰叁貳參肆伍陆陸柒捌玖拾佰仟]+)';
 
 const NUMBERED_TITLE_RE = new RegExp(
-  `^(?:(?:Chương|Chapter|Hồi|Quyển|Tập)\\s+${NUMBER_TOKEN_SRC}|Thứ\\s+${NUMBER_TOKEN_SRC}(?:\\s*chương)?)(?=$|\\s|[:.\\-—–,()（\\[【])`,
+  `^(?:(?:Chương|Hồi|Quyển|Tập)\\s+(?:thứ\\s+)?${NUMBER_TOKEN_SRC}|Chapter\\s+${NUMBER_TOKEN_SRC}|Thứ\\s+${NUMBER_TOKEN_SRC}(?:\\s*chương)?)(?=$|\\s|[:.\\-—–,()（\\[【])`,
   'iu'
 );
 
@@ -107,6 +112,244 @@ const CHINESE_UNIT_VALUES: Record<string, number> = {
   万: 10000,
   萬: 10000,
 };
+
+const VN_DIGIT_VALUES: Record<string, number> = {
+  không: 0,
+  một: 1,
+  mốt: 1,
+  hai: 2,
+  ba: 3,
+  bốn: 4,
+  tư: 4,
+  năm: 5,
+  lăm: 5,
+  nhăm: 5,
+  sáu: 6,
+  bảy: 7,
+  bẩy: 7,
+  tám: 8,
+  chín: 9,
+  nhất: 1,
+  nhị: 2,
+  tam: 3,
+  tứ: 4,
+  ngũ: 5,
+  lục: 6,
+  thất: 7,
+  bát: 8,
+  cửu: 9,
+};
+
+const VN_ZERO_PLACEHOLDERS = new Set<string>(['linh', 'lẻ']);
+
+const VN_UNIT_VALUES: Record<string, number> = {
+  mười: 10,
+  mươi: 10,
+  thập: 10,
+  trăm: 100,
+  bách: 100,
+  nghìn: 1000,
+  ngàn: 1000,
+  thiên: 1000,
+  vạn: 10000,
+};
+
+const STRICT_ROMAN_NUMERAL_RE =
+  /^M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$/;
+
+const ROMAN_DIGIT_VALUES: Record<string, number> = {
+  I: 1,
+  V: 5,
+  X: 10,
+  L: 50,
+  C: 100,
+  D: 500,
+  M: 1000,
+};
+
+const TITLE_PREFIX_DELIM_RE = /^[\s:：.\-—–,()（\[【*_#]/;
+const CHINESE_PREFIX_AT_START_RE =
+  /^第\s*([\d０-９零〇一二三四五六七八九十百千万两兩萬壹贰叁貳參肆伍陆陸柒捌玖拾佰仟]+)\s*[章节回卷]/;
+const LABELED_PREFIX_AT_START_RE =
+  /^(?:(Chương|Hồi|Quyển|Tập)(?:\s+thứ)?|(Chapter|Thứ))\s+/iu;
+const ARABIC_TOKEN_RE = /^([\d０-９]+)(?=$|[\s:：.\-—–,()（\[【*_#])/;
+const CHINESE_NUM_TOKEN_RE =
+  /^([零〇一二三四五六七八九十百千万两兩萬壹贰叁貳參肆伍陆陸柒捌玖拾佰仟]+)(?=$|[\s:：.\-—–,()（\[【*_#])/;
+const UPPER_ROMAN_TOKEN_RE = /^([IVXLCDM]+)(?=$|[\s:：.\-—–,()（\[【*_#])/;
+const THU_CHUONG_SUFFIX_RE = /^\s*chương(?=$|[\s:：.\-—–,()（\[【*_#])/iu;
+
+/**
+ * Kiểm tra một ký tự có phải ký tự chữ số/đơn vị số Hán hay không (giản thể, phồn thể, chữ hoa tài chính).
+ */
+export function isChineseNumeralChar(ch: string): boolean {
+  if (!ch || typeof ch !== 'string') return false;
+  const norm = ch.normalize('NFKC');
+  return norm.length === 1 && (norm in CHINESE_DIGIT_VALUES || norm in CHINESE_UNIT_VALUES);
+}
+
+/**
+ * Kiểm tra toàn bộ chuỗi có phải thuần ký tự chữ số Hán (ví dụ: 十七, 二十七, 十三) hay không.
+ */
+export function isPureChineseNumeral(text: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  const norm = sanitizeInvisibleChars(text).normalize('NFKC').trim();
+  if (!norm) return false;
+  for (const ch of norm) {
+    if (!isChineseNumeralChar(ch)) return false;
+  }
+  return true;
+}
+
+/**
+ * Phân tích số La Mã viết hoa chuẩn (VII -> 7, XVII -> 17, XXVII -> 27).
+ */
+export function parseRomanNumeral(raw: string): number | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = sanitizeInvisibleChars(raw).trim();
+  if (!trimmed || !STRICT_ROMAN_NUMERAL_RE.test(trimmed)) return null;
+
+  let total = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const cur = ROMAN_DIGIT_VALUES[trimmed[i]];
+    const next = i + 1 < trimmed.length ? ROMAN_DIGIT_VALUES[trimmed[i + 1]] : 0;
+    total += cur < next ? -cur : cur;
+  }
+  return Number.isSafeInteger(total) && total >= 1 && total <= MAX_CHAPTER_NUMERAL ? total : null;
+}
+
+function parseVietnameseSectionUnderWan(tokens: string[]): number | null {
+  if (tokens.length === 0) return 0;
+
+  let section = 0;
+  let currentDigit: number | null = null;
+  let lastUnit = 0;
+  let afterZeroPlaceholder = false;
+  let afterTensUnit = false;
+
+  for (const tok of tokens) {
+    if (VN_ZERO_PLACEHOLDERS.has(tok)) {
+      if (lastUnit < 100 || currentDigit !== null || afterZeroPlaceholder) {
+        return null;
+      }
+      afterZeroPlaceholder = true;
+      afterTensUnit = false;
+      continue;
+    }
+
+    if (tok in VN_DIGIT_VALUES) {
+      const val = VN_DIGIT_VALUES[tok];
+      if (val === 0) {
+        if (lastUnit < 100 || currentDigit !== null || afterZeroPlaceholder) {
+          return null;
+        }
+        currentDigit = 0;
+        afterZeroPlaceholder = true;
+        afterTensUnit = false;
+        continue;
+      }
+
+      if (afterTensUnit || afterZeroPlaceholder) {
+        if (currentDigit !== null && !(afterZeroPlaceholder && currentDigit === 0)) {
+          return null;
+        }
+        section += val;
+        currentDigit = null;
+        afterTensUnit = false;
+        afterZeroPlaceholder = false;
+        lastUnit = 1;
+        continue;
+      }
+      if (currentDigit !== null) return null;
+      if (lastUnit === 1) return null;
+      currentDigit = val;
+      continue;
+    }
+
+    if (tok in VN_UNIT_VALUES) {
+      const unit = VN_UNIT_VALUES[tok];
+      if (unit >= 10000) return null;
+
+      if (tok === 'mươi') {
+        if (currentDigit === null || currentDigit < 2) return null;
+        if (lastUnit !== 0 && lastUnit < 100) return null;
+      } else if (tok === 'mười') {
+        if (currentDigit !== null) return null;
+        if (lastUnit !== 0 && lastUnit < 100) return null;
+      } else if (tok === 'thập') {
+        if (currentDigit !== null && currentDigit < 2) return null;
+        if (lastUnit !== 0 && lastUnit < 100) return null;
+      } else {
+        // trăm / bách / nghìn / ngàn / thiên
+        if (currentDigit === null) return null;
+        if (currentDigit === 0 && !afterZeroPlaceholder) return null;
+        if (lastUnit !== 0 && lastUnit <= unit) return null;
+      }
+
+      const factor = currentDigit !== null ? currentDigit : 1;
+      section += factor * unit;
+      currentDigit = null;
+      afterZeroPlaceholder = false;
+      afterTensUnit = unit === 10;
+      lastUnit = unit;
+      continue;
+    }
+
+    return null;
+  }
+
+  if (afterZeroPlaceholder) return null;
+  if (currentDigit !== null) {
+    if (currentDigit === 0 || lastUnit === 1) return null;
+    section += currentDigit;
+  }
+
+  return section;
+}
+
+function parseVietnameseNumeralTokens(tokens: string[]): number | null {
+  if (tokens.length === 0) return null;
+
+  const vanIndices = tokens
+    .map((tok, idx) => (tok === 'vạn' ? idx : -1))
+    .filter((idx) => idx >= 0);
+  if (vanIndices.length > 1) return null;
+
+  let total = 0;
+  if (vanIndices.length === 1) {
+    const vanIdx = vanIndices[0];
+    const upper = tokens.slice(0, vanIdx);
+    const lower = tokens.slice(vanIdx + 1);
+    if (upper.length === 0) return null;
+
+    const upperVal = parseVietnameseSectionUnderWan(upper);
+    const lowerVal = parseVietnameseSectionUnderWan(lower);
+    if (upperVal === null || lowerVal === null || upperVal <= 0) return null;
+    total = upperVal * 10000 + lowerVal;
+  } else {
+    const val = parseVietnameseSectionUnderWan(tokens);
+    if (val === null) return null;
+    total = val;
+  }
+
+  return Number.isSafeInteger(total) && total >= 1 && total <= MAX_CHAPTER_NUMERAL ? total : null;
+}
+
+/**
+ * Phân tích chữ số tiếng Việt và Hán-Việt phổ thông (bảy -> 7, mười bảy -> 17,
+ * hai mươi bảy -> 27, một trăm linh bảy -> 107, thập thất -> 17, nhị thập thất -> 27).
+ */
+export function parseVietnameseNumeral(raw: string): number | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = sanitizeInvisibleChars(raw)
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  const tokens = cleaned.split(' ');
+  if (tokens.length > 12) return null;
+  return parseVietnameseNumeralTokens(tokens);
+}
 
 function sanitizeInvisibleChars(text: string): string {
   if (!text || typeof text !== 'string') return '';
@@ -228,6 +471,236 @@ export function parseChineseNumeral(raw: string): number | null {
   }
 
   return Number.isSafeInteger(total) && total >= 1 && total <= MAX_CHAPTER_NUMERAL ? total : null;
+}
+
+interface ParsedChapterPrefixDetail {
+  span: ChapterNumberPrefixSpan;
+  number: number;
+  label: string;
+}
+
+function parseChapterPrefixDetail(line: string): ParsedChapterPrefixDetail | null {
+  if (!line || typeof line !== 'string') return null;
+
+  const trimmed = sanitizeInvisibleChars(line).trim();
+  if (!trimmed || OPENING_DIALOGUE_QUOTE_RE.test(trimmed)) return null;
+
+  const stripped = stripTitleDecorators(trimmed);
+  if (!stripped || stripped.length > MAX_TITLE_LINE_LENGTH) return null;
+  if (OPENING_DIALOGUE_QUOTE_RE.test(stripped)) return null;
+
+  if (SPECIAL_VN_TITLE_RE.test(stripped) || SPECIAL_ZH_TITLE_RE.test(stripped.normalize('NFKC'))) {
+    return null;
+  }
+
+  const leadingMatch = line.match(LEADING_DECORATORS_RE);
+  const contentStart = leadingMatch ? leadingMatch[0].length : 0;
+  const restFromStart = line.slice(contentStart);
+  if (!restFromStart || OPENING_DIALOGUE_QUOTE_RE.test(restFromStart)) return null;
+
+  // 1. Tiêu đề đánh số tiếng Trung: 第...章/节/回/卷
+  const zhMatch = restFromStart.match(CHINESE_PREFIX_AT_START_RE);
+  if (zhMatch) {
+    const parsedNum = parseChineseNumeral(zhMatch[1]);
+    if (parsedNum !== null) {
+      return {
+        span: { start: contentStart, end: contentStart + zhMatch[0].length },
+        number: parsedNum,
+        label: 'Chương',
+      };
+    }
+    return null;
+  }
+
+  // 2. Tiêu đề đánh số tiếng Việt / tiếng Anh: Chương / Chapter / Hồi / Quyển / Tập / Thứ
+  const labelMatch = restFromStart.match(LABELED_PREFIX_AT_START_RE);
+  if (!labelMatch) return null;
+
+  const rawLabel = labelMatch[1] || labelMatch[2];
+  const isThu = rawLabel.toLowerCase() === 'thứ';
+  const afterLabelOffset = contentStart + labelMatch[0].length;
+  const restAfterLabel = line.slice(afterLabelOffset);
+
+  const finalize = (numEndOffset: number, parsedNum: number): ParsedChapterPrefixDetail => {
+    let end = numEndOffset;
+    if (isThu) {
+      const thuSuffix = line.slice(end).match(THU_CHUONG_SUFFIX_RE);
+      if (thuSuffix) end += thuSuffix[0].length;
+    }
+    return {
+      span: { start: contentStart, end },
+      number: parsedNum,
+      label: isThu ? 'Chương' : rawLabel,
+    };
+  };
+
+  // 2a. Số Ả Rập (kể cả toàn giác NFKC)
+  const arabicMatch = restAfterLabel.match(ARABIC_TOKEN_RE);
+  if (arabicMatch) {
+    const parsedNum = parseChineseNumeral(arabicMatch[1]);
+    if (parsedNum !== null) {
+      return finalize(afterLabelOffset + arabicMatch[0].length, parsedNum);
+    }
+    return null;
+  }
+
+  // 2b. Chữ số Hán đi kèm nhãn Chương/Hồi...
+  const cnTokenMatch = restAfterLabel.match(CHINESE_NUM_TOKEN_RE);
+  if (cnTokenMatch) {
+    const parsedNum = parseChineseNumeral(cnTokenMatch[1]);
+    if (parsedNum !== null) {
+      return finalize(afterLabelOffset + cnTokenMatch[0].length, parsedNum);
+    }
+    return null;
+  }
+
+  // 2c. Số La Mã viết hoa chuẩn (tránh nhận nhầm từ tiếng Việt viết thường như "im")
+  const romanMatch = restAfterLabel.match(UPPER_ROMAN_TOKEN_RE);
+  if (romanMatch) {
+    const parsedNum = parseRomanNumeral(romanMatch[1]);
+    if (parsedNum !== null) {
+      return finalize(afterLabelOffset + romanMatch[0].length, parsedNum);
+    }
+    return null;
+  }
+
+  // 2d. Số tiếng Việt / Hán-Việt theo ngữ pháp (dừng trước từ phụ đề không có dấu ':')
+  const wordRegex = /([^\s:：.\-—–,()（\[【*_#]+)/g;
+  const collected: Array<{ token: string; end: number }> = [];
+  let match: RegExpExecArray | null;
+  let lastEnd = 0;
+
+  while ((match = wordRegex.exec(restAfterLabel)) !== null && collected.length < 8) {
+    const gap = restAfterLabel.slice(lastEnd, match.index);
+    if (lastEnd > 0 && /[:：.\-—–,()（\[【*_#]/.test(gap)) break;
+    if (lastEnd === 0 && match.index > 0) break;
+    const token = match[1].normalize('NFC').toLowerCase();
+    const isKnownVocab =
+      token in VN_DIGIT_VALUES || VN_ZERO_PLACEHOLDERS.has(token) || token in VN_UNIT_VALUES;
+    if (!isKnownVocab) break;
+
+    collected.push({ token, end: match.index + match[1].length });
+    lastEnd = match.index + match[1].length;
+  }
+
+  let bestNum: number | null = null;
+  let bestEndOffset = -1;
+  const prefixTokens: string[] = [];
+
+  for (let i = 0; i < collected.length; i++) {
+    const tok = collected[i].token;
+    prefixTokens.push(tok);
+    const parsed = parseVietnameseNumeralTokens(prefixTokens);
+    if (parsed !== null) {
+      const endPos = afterLabelOffset + collected[i].end;
+      const tail = line.slice(endPos);
+      if (tail.length === 0 || TITLE_PREFIX_DELIM_RE.test(tail)) {
+        bestNum = parsed;
+        bestEndOffset = endPos;
+      }
+      continue;
+    }
+
+    // Cho phép tiếp tục chỉ khi vừa gặp từ nối số 0 ('linh', 'lẻ', 'không')
+    if (!VN_ZERO_PLACEHOLDERS.has(tok) && tok !== 'không') {
+      break;
+    }
+  }
+
+  if (bestNum !== null && bestEndOffset > afterLabelOffset) {
+    return finalize(bestEndOffset, bestNum);
+  }
+
+  return null;
+}
+
+/**
+ * Xác định chính xác dải UTF-16 của phần chỉ số thứ tự chương ở đầu dòng tiêu đề
+ * (không bao gồm dấu phân cách hay phụ đề phía sau). Trả về null với tiêu đề đặc biệt/văn xuôi.
+ */
+export function findChapterNumberPrefixSpan(line: string): ChapterNumberPrefixSpan | null {
+  const detail = parseChapterPrefixDetail(line);
+  return detail ? detail.span : null;
+}
+
+/**
+ * Trích xuất giá trị số chương chuẩn hóa từ tiêu đề chương bất kỳ
+ * (hỗ trợ số Ả Rập, Hán giản/phồn/tài chính, Việt, Hán-Việt và La Mã viết hoa).
+ */
+export function parseChapterNumberFromTitle(title: string): number | null {
+  const detail = parseChapterPrefixDetail(title);
+  return detail ? detail.number : null;
+}
+
+/**
+ * Đối chiếu và khôi phục số chương trên tiêu đề dịch nếu lệch so với tiêu đề nguyên tác,
+ * giữ nguyên nhãn loại (`Chương`/`Chapter`/`Hồi`/`Quyển`/`Tập`), dấu câu, `(Thượng)`/`(Hạ)` và phụ đề.
+ */
+export function reconcileTranslatedChapterTitleNumber(
+  translatedTitle: string,
+  sourceTitle: string
+): string {
+  if (!translatedTitle || !sourceTitle) return translatedTitle || '';
+  const sourceNum = parseChapterNumberFromTitle(sourceTitle);
+  const transDetail = parseChapterPrefixDetail(translatedTitle);
+  if (sourceNum === null || !transDetail || transDetail.number === sourceNum) {
+    return translatedTitle;
+  }
+
+  const label = transDetail.label;
+  const replacement = `${label} ${sourceNum}`;
+  return (
+    translatedTitle.slice(0, transDetail.span.start) +
+    replacement +
+    translatedTitle.slice(transDetail.span.end)
+  );
+}
+
+/**
+ * Bảo đảm số chương trên dòng tiêu đề đầu tiên của bản dịch khớp với tiêu đề nguyên tác
+ * (hoặc metadata `chapterTitle` khi phần thân nguồn không có dòng tiêu đề đánh số).
+ */
+export function ensureChapterNumberMatchesSource(
+  sourceText: string,
+  translatedText: string,
+  chapterTitle?: string
+): string {
+  if (!translatedText || typeof translatedText !== 'string') return translatedText || '';
+
+  const extractedSourceTitle = extractChapterTitle(sourceText || '');
+  const metaTitle =
+    chapterTitle && !isPlaceholderChapterTitle(chapterTitle)
+      ? stripTitleDecorators(chapterTitle)
+      : '';
+  const sourceSeed =
+    extractedSourceTitle && parseChapterNumberFromTitle(extractedSourceTitle) !== null
+      ? extractedSourceTitle
+      : metaTitle && parseChapterNumberFromTitle(metaTitle) !== null
+        ? metaTitle
+        : '';
+
+  if (!sourceSeed) return translatedText;
+
+  // Quét dòng nội dung đầu tiên (bỏ qua dòng trống / đường kẻ trang trí) và giữ nguyên newline gốc
+  const lineRe = /[^\r\n]+/g;
+  let match: RegExpExecArray | null;
+  while ((match = lineRe.exec(translatedText)) !== null) {
+    const rawLine = match[0];
+    const trimmed = rawLine.trim();
+    if (!trimmed || DIVIDER_LINE_RE.test(trimmed)) continue;
+
+    if (!isChapterTitleLine(trimmed)) return translatedText;
+    const reconciled = reconcileTranslatedChapterTitleNumber(rawLine, sourceSeed);
+    if (reconciled === rawLine) return translatedText;
+
+    return (
+      translatedText.slice(0, match.index) +
+      reconciled +
+      translatedText.slice(match.index + rawLine.length)
+    );
+  }
+
+  return translatedText;
 }
 
 /**
@@ -575,10 +1048,24 @@ export function resolveExportChapterTitle(input: {
     break;
   }
 
+  const extractedSrcTitle = extractChapterTitle(input.sourceText || '');
+  const cleanMetaCandidate = stripTitleDecorators(input.chapterTitle || '');
+  const sourceNumSeed =
+    extractedSrcTitle && parseChapterNumberFromTitle(extractedSrcTitle) !== null
+      ? extractedSrcTitle
+      : cleanMetaCandidate &&
+          !isPlaceholderChapterTitle(cleanMetaCandidate) &&
+          parseChapterNumberFromTitle(cleanMetaCandidate) !== null
+        ? cleanMetaCandidate
+        : '';
+
   // 1. Ưu tiên tiêu đề tiếng Việt sạch từ bản dịch
   if (detectedLine && isCleanVietnameseChapterTitle(detectedLine)) {
+    const rawFormatted = stripTitleDecorators(detectedLine);
     return {
-      formattedTitle: stripTitleDecorators(detectedLine),
+      formattedTitle: sourceNumSeed
+        ? reconcileTranslatedChapterTitleNumber(rawFormatted, sourceNumSeed)
+        : rawFormatted,
       titleSource: 'translated_body',
       usedFallbackTitle: false,
       extractedLineIndex,
@@ -592,8 +1079,11 @@ export function resolveExportChapterTitle(input: {
     countHanCharacters(cleanMetaTitle) === 0 &&
     !isPlaceholderChapterTitle(cleanMetaTitle)
   ) {
+    const rawFormatted = buildFallbackVietnameseTitle(cleanMetaTitle, safeIndex);
     return {
-      formattedTitle: buildFallbackVietnameseTitle(cleanMetaTitle, safeIndex),
+      formattedTitle: sourceNumSeed
+        ? reconcileTranslatedChapterTitleNumber(rawFormatted, sourceNumSeed)
+        : rawFormatted,
       titleSource: 'chapter_metadata',
       usedFallbackTitle: false,
       extractedLineIndex,
@@ -609,7 +1099,9 @@ export function resolveExportChapterTitle(input: {
   const fallbackSeed = detectedLine || metaSeed || sourceSeed || '';
   const fallbackTitle = buildFallbackVietnameseTitle(fallbackSeed, safeIndex);
   return {
-    formattedTitle: fallbackTitle,
+    formattedTitle: sourceNumSeed
+      ? reconcileTranslatedChapterTitleNumber(fallbackTitle, sourceNumSeed)
+      : fallbackTitle,
     titleSource: 'fallback_numbered',
     usedFallbackTitle: true,
     extractedLineIndex,

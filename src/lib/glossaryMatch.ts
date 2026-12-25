@@ -12,6 +12,11 @@ import {
 } from '../types';
 import { DiscoveredEntity } from '../services/translation/types';
 import { canonicalizeHan, findCanonicalSubstring, isHanEquivalent } from './sinoNormalize';
+import {
+  findChapterNumberPrefixSpan,
+  isChineseNumeralChar,
+  isPureChineseNumeral,
+} from './chapterTitle';
 import { sanitizePromptInput } from './text';
 
 const HAN_CHAR_REGEX = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/;
@@ -432,11 +437,131 @@ function indexCodePoints(text: string): IndexedChar[] {
   return out;
 }
 
+interface ProtectedTextRange {
+  start: number;
+  end: number;
+}
+
+function computeProtectedHeaderRanges(text: string): ProtectedTextRange[] {
+  if (!text) return [];
+  const ranges: ProtectedTextRange[] = [];
+  const lineRe = /[^\r\n]+/g;
+  let match: RegExpExecArray | null;
+  while ((match = lineRe.exec(text)) !== null) {
+    const span = findChapterNumberPrefixSpan(match[0]);
+    if (span) {
+      ranges.push({ start: match.index + span.start, end: match.index + span.end });
+    }
+  }
+  return ranges;
+}
+
+function overlapsProtectedRange(start: number, end: number, ranges: ProtectedTextRange[]): boolean {
+  for (let i = 0; i < ranges.length; i++) {
+    if (start < ranges[i].end && end > ranges[i].start) return true;
+  }
+  return false;
+}
+
+function getPrevCodePoint(text: string, index: number): string {
+  if (index <= 0) return '';
+  const prevUnit = text.charCodeAt(index - 1);
+  if (index >= 2 && prevUnit >= 0xdc00 && prevUnit <= 0xdfff) {
+    const hiUnit = text.charCodeAt(index - 2);
+    if (hiUnit >= 0xd800 && hiUnit <= 0xdbff) {
+      return text.slice(index - 2, index);
+    }
+  }
+  return text[index - 1];
+}
+
+function getNextCodePoint(text: string, index: number): string {
+  if (index >= text.length) return '';
+  const cp = text.codePointAt(index);
+  if (cp === undefined) return '';
+  return text.slice(index, index + (cp > 0xffff ? 2 : 1));
+}
+
+function isBlockedByNumeralBoundary(
+  text: string,
+  startIndex: number,
+  endIndex: number,
+  surfaceForm: string
+): boolean {
+  if (!isPureChineseNumeral(surfaceForm)) return false;
+  const prevChar = getPrevCodePoint(text, startIndex);
+  const nextChar = getNextCodePoint(text, endIndex);
+  if ((prevChar && isChineseNumeralChar(prevChar)) || (nextChar && isChineseNumeralChar(nextChar))) {
+    return true;
+  }
+  if (prevChar === '第' && nextChar && /[章节回卷]/.test(nextChar)) {
+    return true;
+  }
+  return false;
+}
+
+function hasValidOccurrenceInSource(
+  sourceText: string,
+  canonicalSource: string,
+  protectedRanges: ProtectedTextRange[],
+  form: string
+): boolean {
+  const trimmed = form.trim();
+  if (!trimmed) return false;
+  const canonForm = canonicalizeHan(trimmed);
+  const hasExact = sourceText.includes(trimmed);
+  const hasCanon = Boolean(canonForm && canonicalSource.includes(canonForm));
+  if (!hasExact && !hasCanon) return false;
+
+  const isPureNum = isPureChineseNumeral(trimmed);
+  // Fast path: non-numeral term with no protected headers can return true immediately
+  if (!isPureNum && protectedRanges.length === 0) return true;
+
+  // Scan ALL exact occurrences first
+  if (hasExact) {
+    let from = 0;
+    while (from <= sourceText.length - trimmed.length) {
+      const idx = sourceText.indexOf(trimmed, from);
+      if (idx === -1) break;
+      const endIdx = idx + trimmed.length;
+      if (
+        !overlapsProtectedRange(idx, endIdx, protectedRanges) &&
+        !isBlockedByNumeralBoundary(sourceText, idx, endIdx, trimmed)
+      ) {
+        return true;
+      }
+      from = idx + 1;
+    }
+  }
+
+  // Scan ALL canonical (Traditional/Simplified) code-point windows if needed
+  if (hasCanon) {
+    const indexed = indexCodePoints(sourceText);
+    const formLen = Array.from(trimmed).length;
+    for (let i = 0; i <= indexed.length - formLen; i++) {
+      const startIndex = indexed[i].utf16Start;
+      const endIndex = indexed[i + formLen - 1].utf16End;
+      const slice = sourceText.slice(startIndex, endIndex);
+      if (slice === trimmed) continue;
+      if (canonicalizeHan(slice) !== canonForm) continue;
+      if (
+        !overlapsProtectedRange(startIndex, endIndex, protectedRanges) &&
+        !isBlockedByNumeralBoundary(sourceText, startIndex, endIndex, slice)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 function findNonOverlappingMatchesForForm(
   sourceParagraph: string,
   indexedChars: IndexedChar[],
   canonSource: string,
-  form: string
+  form: string,
+  protectedRanges: ProtectedTextRange[]
 ): Array<{ charStart: number; charEnd: number; startIndex: number; endIndex: number; matchedForm: string }> {
   const trimmed = form.trim();
   if (!trimmed) return [];
@@ -459,6 +584,9 @@ function findNonOverlappingMatchesForForm(
 
     const matched = candidateSlice === trimmed || (canonForm.length > 0 && canonicalizeHan(candidateSlice) === canonForm);
     if (!matched) continue;
+
+    if (overlapsProtectedRange(startIndex, endIndex, protectedRanges)) continue;
+    if (isBlockedByNumeralBoundary(sourceParagraph, startIndex, endIndex, candidateSlice)) continue;
 
     if (isSingleHan) {
       const prevHan = i > 0 && HAN_CHAR_REGEX.test(indexedChars[i - 1].ch);
@@ -493,6 +621,7 @@ export function findNonOverlappingParagraphTerms<T extends GlossaryEntryLike>(
   const indexedChars = indexCodePoints(sourceParagraph);
   if (indexedChars.length === 0) return [];
   const canonSource = canonicalizeHan(sourceParagraph);
+  const protectedRanges = computeProtectedHeaderRanges(sourceParagraph);
 
   interface CandidateOccurrence {
     item: T;
@@ -509,7 +638,13 @@ export function findNonOverlappingParagraphTerms<T extends GlossaryEntryLike>(
     if (!item) continue;
     for (const form of getAllSurfaceForms(item)) {
       if (countHanChars(form) === 0) continue;
-      const matches = findNonOverlappingMatchesForForm(sourceParagraph, indexedChars, canonSource, form);
+      const matches = findNonOverlappingMatchesForForm(
+        sourceParagraph,
+        indexedChars,
+        canonSource,
+        form,
+        protectedRanges
+      );
       for (const m of matches) {
         allOccurrences.push({
           item,
@@ -592,6 +727,7 @@ export function selectRelevantGlossary<T extends GlossaryEntryLike>(
   const maxPinned = options?.maxPinned ?? 50;
   const safeSource = sourceText || '';
   const canonicalSource = canonicalizeHan(safeSource);
+  const protectedRanges = computeProtectedHeaderRanges(safeSource);
 
   const matchedInSource: T[] = [];
   const pinnedExtras: T[] = [];
@@ -602,12 +738,7 @@ export function selectRelevantGlossary<T extends GlossaryEntryLike>(
 
     if (safeSource) {
       for (const form of forms) {
-        if (safeSource.includes(form)) {
-          isMatched = true;
-          break;
-        }
-        const canonicalForm = canonicalizeHan(form);
-        if (canonicalForm && canonicalSource.includes(canonicalForm)) {
+        if (hasValidOccurrenceInSource(safeSource, canonicalSource, protectedRanges, form)) {
           isMatched = true;
           break;
         }
@@ -650,22 +781,28 @@ export function filterGlossaryForChapter<T extends GlossaryEntryLike>(
 /**
  * Tách văn bản thành các phân đoạn ngoài [...] và bên trong [...] để không thay lồng.
  */
-function splitOutsideBrackets(text: string): Array<{ text: string; isBracketed: boolean }> {
-  const parts: Array<{ text: string; isBracketed: boolean }> = [];
+function splitOutsideBrackets(
+  text: string
+): Array<{ text: string; isBracketed: boolean; startOffset: number }> {
+  const parts: Array<{ text: string; isBracketed: boolean; startOffset: number }> = [];
   const bracketRegex = /\[[^\]]*\]/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
   while ((match = bracketRegex.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      parts.push({ text: text.slice(lastIndex, match.index), isBracketed: false });
+      parts.push({
+        text: text.slice(lastIndex, match.index),
+        isBracketed: false,
+        startOffset: lastIndex,
+      });
     }
-    parts.push({ text: match[0], isBracketed: true });
+    parts.push({ text: match[0], isBracketed: true, startOffset: match.index });
     lastIndex = match.index + match[0].length;
   }
 
   if (lastIndex < text.length) {
-    parts.push({ text: text.slice(lastIndex), isBracketed: false });
+    parts.push({ text: text.slice(lastIndex), isBracketed: false, startOffset: lastIndex });
   }
 
   return parts;
@@ -686,7 +823,7 @@ interface SubstitutionCandidate<T extends GlossaryEntryLike> {
 export function substituteGlossaryTermsSafely<T extends GlossaryEntryLike>(
   sourceText: string,
   glossary: T[],
-  options?: { minHanLength?: number; annotationStyle?: 'bracket-only' | 'inline-pair' }
+  options?: { minHanLength?: number; annotationStyle?: 'bracket-only' | 'inline-pair' | 'plain' }
 ): SafeSubstitutionResult<T> {
   if (!sourceText || !Array.isArray(glossary) || glossary.length === 0) {
     return {
@@ -757,6 +894,19 @@ export function substituteGlossaryTermsSafely<T extends GlossaryEntryLike>(
         });
       }
     }
+    // Include every verbatim Traditional/Simplified variant listed on the same item
+    for (const altForm of getAllSurfaceForms(cand.item)) {
+      if (altForm === cand.surfaceForm || addedActualForms.has(altForm)) continue;
+      if (countHanChars(altForm) < minHanLength) continue;
+      if (canonicalizeHan(altForm) === cand.canonicalForm && outerTextOnly.includes(altForm)) {
+        addedActualForms.add(altForm);
+        formBySegmentMap.push({
+          actualForm: altForm,
+          item: cand.item,
+          charLen: Array.from(altForm).length,
+        });
+      }
+    }
     // Tìm biến thể phồn/giản thể thật trong outerTextOnly
     if (canonicalOuter.includes(cand.canonicalForm)) {
       const realMatch = findCanonicalSubstring(outerTextOnly, cand.surfaceForm);
@@ -783,6 +933,7 @@ export function substituteGlossaryTermsSafely<T extends GlossaryEntryLike>(
 
   let totalReplacements = 0;
   const usedItems = new Set<T>();
+  const protectedRanges = computeProtectedHeaderRanges(sourceText);
   const segments = splitOutsideBrackets(sourceText);
 
   const rebuilt = segments
@@ -796,10 +947,13 @@ export function substituteGlossaryTermsSafely<T extends GlossaryEntryLike>(
       while (cursor < text.length) {
         let matchedEntry: { actualForm: string; item: T } | null = null;
         for (const entry of formBySegmentMap) {
-          if (text.startsWith(entry.actualForm, cursor)) {
-            matchedEntry = entry;
-            break;
-          }
+          if (!text.startsWith(entry.actualForm, cursor)) continue;
+          const globalStart = seg.startOffset + cursor;
+          const globalEnd = globalStart + entry.actualForm.length;
+          if (overlapsProtectedRange(globalStart, globalEnd, protectedRanges)) continue;
+          if (isBlockedByNumeralBoundary(sourceText, globalStart, globalEnd, entry.actualForm)) continue;
+          matchedEntry = entry;
+          break;
         }
 
         if (matchedEntry) {
@@ -807,7 +961,9 @@ export function substituteGlossaryTermsSafely<T extends GlossaryEntryLike>(
           out +=
             annotationStyle === 'inline-pair'
               ? `${matchedEntry.actualForm}[${viClean}]`
-              : `[${viClean}]`;
+              : annotationStyle === 'plain'
+                ? viClean
+                : `[${viClean}]`;
           cursor += matchedEntry.actualForm.length;
           totalReplacements++;
           usedItems.add(matchedEntry.item);
@@ -1030,6 +1186,7 @@ export function prioritizeKnownTermsForChapter(
   const safeSource = sourceText || '';
   const canonSource = canonicalizeHan(safeSource);
   const indexedSourceChars = safeSource ? indexCodePoints(safeSource) : [];
+  const protectedRanges = computeProtectedHeaderRanges(safeSource);
 
   const matched: string[] = [];
   const pinned: string[] = [];
@@ -1052,14 +1209,11 @@ export function prioritizeKnownTermsForChapter(
         const trimmed = form.trim();
         if (!trimmed) continue;
         if (countHanChars(trimmed) === 1 && Array.from(trimmed).length === 1) {
-          if (findNonOverlappingMatchesForForm(safeSource, indexedSourceChars, canonSource, trimmed).length > 0) {
+          if (findNonOverlappingMatchesForForm(safeSource, indexedSourceChars, canonSource, trimmed, protectedRanges).length > 0) {
             isMatched = true;
             break;
           }
-        } else if (
-          safeSource.includes(trimmed) ||
-          (canonSource && canonSource.includes(canonicalizeHan(trimmed)))
-        ) {
+        } else if (hasValidOccurrenceInSource(safeSource, canonSource, protectedRanges, trimmed)) {
           isMatched = true;
           break;
         }

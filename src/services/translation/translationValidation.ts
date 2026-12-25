@@ -15,6 +15,7 @@ import {
   countHanCharacters,
   extractChapterTitle,
   isPlaceholderChapterTitle,
+  parseChapterNumberFromTitle,
   stripTitleDecorators,
 } from '../../lib/chapterTitle';
 
@@ -434,6 +435,29 @@ export function checkChapterTitleIntegrity(params: {
         source: 'deterministic',
       },
     ];
+  }
+
+  // Kiểm tra lệch số chương tất định giữa nguyên tác và bản dịch (Feature 182)
+  if (transTitle) {
+    const sourceNum = sourceTitle ? parseChapterNumberFromTitle(sourceTitle) : null;
+    const metaNum =
+      cleanMeta && !isPlaceholderChapterTitle(cleanMeta)
+        ? parseChapterNumberFromTitle(cleanMeta)
+        : null;
+    const expectedNum = sourceNum ?? metaNum;
+    const translatedNum = parseChapterNumberFromTitle(transTitle);
+    if (expectedNum !== null && translatedNum !== null && translatedNum !== expectedNum) {
+      return [
+        {
+          type: 'mistranslation',
+          severity: 'critical',
+          targetText: transTitle,
+          description: `${TITLE_DEFECT_PREFIX} Số chương trong bản dịch (${translatedNum}) không khớp nguyên tác (${expectedNum}).`,
+          paragraphIndex: 0,
+          source: 'deterministic',
+        },
+      ];
+    }
   }
 
   return [];

@@ -23,7 +23,7 @@ const VARIANT_STYLES: Record<ButtonVariant, string> = {
   ghost:
     'bg-transparent text-text-muted font-medium hover:bg-parchment-2 hover:text-text-main',
   danger:
-    'bg-transparent text-text-muted font-medium hover:bg-polish/15 hover:text-polish',
+    'bg-danger text-white font-bold hover:bg-danger-darker active:bg-danger-darkest shadow-xs',
 };
 
 const SIZE_STYLES: Record<ButtonSize, string> = {

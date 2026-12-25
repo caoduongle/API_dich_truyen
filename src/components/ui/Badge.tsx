@@ -9,7 +9,7 @@ export type BadgeTone = 'neutral' | 'polish' | 'warning' | 'danger' | 'solid' | 
 const TONE_STYLES: Record<BadgeTone, string> = {
   neutral: 'bg-parchment-2 text-text-main border-parchment-2',
   polish: 'bg-polish/15 text-polish border-polish/40',
-  warning: 'bg-amber-950/40 text-amber-300 border-amber-800/50',
+  warning: 'bg-warning/15 text-warning border-warning/40',
   danger: 'bg-polish/10 text-polish border-polish/40',
   solid: 'bg-polish text-white border-[#8F2D1E] uppercase tracking-wider',
   success: 'bg-success/15 text-success border-success/40',

@@ -464,5 +464,56 @@ describe('glossaryMatch (User Story 1 & 2 Foundation)', () => {
       expect(res.entries).toEqual([]);
       expect(res.matchedInSource).toEqual([]);
     });
+
+    it('Feature 182: protects chapter-number prefixes and larger Chinese numerals while matching standalone numeral terms in subtitles and body', () => {
+      const glossary: GlossaryItem[] = [
+        makeItem({ id: 'g17', chinese: '十七', vietnamese: 'Mười bảy', type: 'character' }),
+        makeItem({ id: 'g13', chinese: '十三', vietnamese: 'Mười ba', type: 'character' }),
+        makeItem({ id: 'g20', chinese: '二十', vietnamese: 'Hai mươi', type: 'character' }),
+      ];
+
+      // Headers ending in 7 (and other numerals) must NEVER be substituted or matched
+      const onlyHeaders = [
+        '第七章 熟人',
+        '第十七章 约定',
+        '第二十七章 暗夜',
+        '第三十七章 迷雾',
+        '第一百二十七章 终局',
+        '第二十三章 转折',
+        '第二十一章 开端',
+        '他今年二十七岁，三十七名守卫在此。',
+      ].join('\n\n');
+
+      expect(substituteGlossaryTermsSafely(onlyHeaders, glossary, { annotationStyle: 'inline-pair' }).substitutedText).toBe(
+        onlyHeaders
+      );
+      expect(substituteGlossaryTermsSafely(onlyHeaders, glossary, { annotationStyle: 'bracket-only' }).substitutedText).toBe(
+        onlyHeaders
+      );
+      expect(substituteGlossaryTermsSafely(onlyHeaders, glossary, { annotationStyle: 'plain' }).substitutedText).toBe(
+        onlyHeaders
+      );
+      expect(filterGlossaryForChapter(onlyHeaders, glossary).matchedInSource).toHaveLength(0);
+      expect(findNonOverlappingParagraphTerms('第二十七章 暗夜', glossary)).toHaveLength(0);
+      expect(findNonOverlappingParagraphTerms('他今年二十七岁。', glossary)).toHaveLength(0);
+
+      // Standalone occurrences AFTER blocked header match MUST still match in subtitle and body
+      const withStandalone = '第二十七章 十七的秘密\n\n他今年二十七岁，认识十七。';
+      expect(selectRelevantGlossary(withStandalone, glossary).matchedInSource.map((e) => e.chinese)).toEqual([
+        '十七',
+      ]);
+      expect(substituteGlossaryTermsSafely(withStandalone, glossary, { annotationStyle: 'inline-pair' }).substitutedText).toBe(
+        '第二十七章 十七[Mười bảy]的秘密\n\n他今年二十七岁，认识十七[Mười bảy]。'
+      );
+      expect(substituteGlossaryTermsSafely(withStandalone, glossary, { annotationStyle: 'plain' }).substitutedText).toBe(
+        '第二十七章 Mười bảy的秘密\n\n他今年二十七岁，认识Mười bảy。'
+      );
+      expect(findNonOverlappingParagraphTerms('第二十七章 十七的秘密', glossary).map((s) => s.matchedForm)).toEqual([
+        '十七',
+      ]);
+      expect(findNonOverlappingParagraphTerms('他今年二十七岁，认识十七。', glossary).map((s) => s.matchedForm)).toEqual([
+        '十七',
+      ]);
+    });
   });
 });

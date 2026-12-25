@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import {
+  checkChapterTitleIntegrity,
   checkGlossaryCompliance,
   classifyTranslationOutcome,
   isAdaptiveSplitRetryableError,
+  runDeterministicTranslationChecks,
+  TITLE_DEFECT_PREFIX,
 } from '../translationValidation';
 import { GeminiRequestError } from '../../gemini/types';
 import { GlossaryItem } from '../../../types';
@@ -251,6 +254,46 @@ describe('classifyTranslationOutcome', () => {
       const para0RawLeaks = detHanTitle.filter((i) => i.type === 'raw_leak' && i.paragraphIndex === 0);
       expect(para0RawLeaks).toHaveLength(1);
       expect(para0RawLeaks[0].description.startsWith(TITLE_DEFECT_PREFIX)).toBe(true);
+    });
+
+    it('Feature 182: emits zero false terminology violations on chapter numbers / larger numerals and detects chapter number mismatch', () => {
+      const glossary = [
+        {
+          id: 'g_17',
+          chinese: '十七',
+          pinyin: 'Mười bảy',
+          vietnamese: 'Mười bảy',
+          type: 'character' as const,
+          note: '',
+        },
+      ];
+
+      const cleanCheck = runDeterministicTranslationChecks({
+        sourceText: '第二十七章 暗夜\n\n他今年二十七岁。',
+        translatedText: 'Chương 27: Đêm tối\n\nHắn năm nay 27 tuổi.',
+        glossary,
+        includeStructureParity: true,
+        chapterTitle: '第二十七章 暗夜',
+      });
+      expect(cleanCheck.filter((i) => i.type === 'terminology')).toHaveLength(0);
+      expect(cleanCheck.filter((i) => i.type === 'mistranslation')).toHaveLength(0);
+
+      const mismatchIssues = checkChapterTitleIntegrity({
+        sourceText: '第二十七章 暗夜\n\n夜风吹过。',
+        translatedText: 'Chương mười bảy: Đêm tối\n\nGió đêm thổi qua.',
+        chapterTitle: '第二十七章 暗夜',
+      });
+      expect(mismatchIssues).toHaveLength(1);
+      expect(mismatchIssues[0].type).toBe('mistranslation');
+      expect(mismatchIssues[0].paragraphIndex).toBe(0);
+      expect(mismatchIssues[0].description.startsWith(TITLE_DEFECT_PREFIX)).toBe(true);
+
+      const matching17 = checkChapterTitleIntegrity({
+        sourceText: '第十七章 约定\n\n夜风吹过。',
+        translatedText: 'Chương mười bảy: Ước hẹn\n\nGió đêm thổi qua.',
+        chapterTitle: '第十七章 约定',
+      });
+      expect(matching17).toHaveLength(0);
     });
   });
 });

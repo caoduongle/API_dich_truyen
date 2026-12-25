@@ -22,6 +22,7 @@ import {
 } from '../services/projectStorageQueue';
 import { useNotifications } from '../context/NotificationContext';
 import { isHanEquivalent } from '../lib/sinoNormalize';
+import { toCanonicalChineseKey } from '../services/glossaryIO';
 import {
     hydrateLegacyReviewQueueFromChaptersAsync,
     needsChapterLoadForReviewHydration,
@@ -336,30 +337,36 @@ export function useProjects(options?: { legacyHydrationDelayMs?: number }) {
     }, [setProjects]);
 
     const handleAddGlossaryItem = useCallback((newItem: Omit<GlossaryItem, 'id'>, force = false) => {
-        let updatedToSave: StoryProject | null = null;
-        setProjects(prev => {
-            const idx = prev.findIndex(p => p.id === activeProjectId);
-            if (idx === -1) return prev;
-            const activeProj = prev[idx];
-
-            const cleanVietnamese = (newItem.vietnamese || '').trim().toLowerCase();
+        const now = Date.now();
+        const itemId = 'glo_' + now + '_' + Math.random().toString(36).substring(2, 6);
+        const createdAt = newItem.createdAt || new Date().toISOString();
+        const applyAdd = (activeProj: StoryProject): StoryProject | null => {
+            const newKey = toCanonicalChineseKey(newItem.chinese);
+            if (!force && !newKey) return null;
             const alreadyExists = activeProj.glossary.some(
                 (g) => {
                     if (force) {
                         return g.chinese.trim() === newItem.chinese.trim();
                     }
-                    return isHanEquivalent(g.chinese, newItem.chinese) ||
-                           (cleanVietnamese && g.vietnamese.trim().toLowerCase() === cleanVietnamese);
+                    return toCanonicalChineseKey(g.chinese) === newKey;
                 }
             );
-            if (alreadyExists) return prev;
+            if (alreadyExists) return null;
 
             const completeItem: GlossaryItem = {
                 ...newItem,
-                id: 'glo_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
-                createdAt: newItem.createdAt || new Date().toISOString()
+                id: itemId,
+                createdAt
             };
-            const updated: StoryProject = { ...activeProj, glossary: [completeItem, ...activeProj.glossary] };
+            return { ...activeProj, glossary: [completeItem, ...activeProj.glossary] };
+        };
+
+        let updatedToSave: StoryProject | null = null;
+        setProjects(prev => {
+            const idx = prev.findIndex(p => p.id === activeProjectId);
+            if (idx === -1) return prev;
+            const updated = applyAdd(prev[idx]);
+            if (!updated) return prev;
             updatedToSave = updated;
 
             const next = [...prev];
@@ -367,40 +374,56 @@ export function useProjects(options?: { legacyHydrationDelayMs?: number }) {
             projectsRef.current = next;
             return next;
         });
+        if (!updatedToSave) {
+            // React 19 defers functional state updaters; mirror existing fallback pattern (see handleConfirmPending)
+            // so IndexedDB persistence always fires on real React roots.
+            const refProj = projectsRef.current.find(p => p.id === activeProjectId);
+            if (refProj) {
+                const fallbackUpdated = applyAdd(refProj);
+                if (fallbackUpdated) {
+                    updatedToSave = fallbackUpdated;
+                    projectsRef.current = projectsRef.current.map(p => p.id === activeProjectId ? fallbackUpdated : p);
+                }
+            }
+        }
         if (updatedToSave) {
             enqueueProjectSave(updatedToSave);
         }
     }, [activeProjectId, setProjects]);
 
     const handleAddGlossaryItems = useCallback((newItems: Omit<GlossaryItem, 'id'>[]) => {
+        const now = Date.now();
+        const batchSuffix = Math.random().toString(36).substring(2, 6);
+        const nowIso = new Date().toISOString();
+        const applyAddBatch = (activeProj: StoryProject): StoryProject | null => {
+            const existingChKeys = new Set<string>();
+            activeProj.glossary.forEach((g) => {
+                const key = toCanonicalChineseKey(g.chinese);
+                if (key) existingChKeys.add(key);
+            });
+
+            const completeItems: GlossaryItem[] = [];
+            newItems.forEach((item, idx2) => {
+                const chKey = toCanonicalChineseKey(item.chinese);
+                if (!chKey || existingChKeys.has(chKey)) return;
+                existingChKeys.add(chKey);
+
+                completeItems.push({
+                    ...item,
+                    id: `glo_md_${now}_${idx2}_${batchSuffix}`,
+                    createdAt: item.createdAt || nowIso
+                });
+            });
+            if (completeItems.length === 0) return null;
+            return { ...activeProj, glossary: [...completeItems, ...activeProj.glossary] };
+        };
+
         let updatedToSave: StoryProject | null = null;
         setProjects(prev => {
             const idx = prev.findIndex(p => p.id === activeProjectId);
             if (idx === -1) return prev;
-            const activeProj = prev[idx];
-
-            const completeItems: GlossaryItem[] = [];
-            newItems.forEach((item, idx2) => {
-                const cleanVietnamese = (item.vietnamese || '').trim().toLowerCase();
-                
-                // Check if item's Chinese already exists in activeProj.glossary or completeItems
-                const chineseExists = activeProj.glossary.some(g => isHanEquivalent(g.chinese, item.chinese)) ||
-                                      completeItems.some(g => isHanEquivalent(g.chinese, item.chinese));
-                if (chineseExists) return;
-
-                // Check if item's Vietnamese already exists in activeProj.glossary or completeItems
-                const vietnameseExists = (cleanVietnamese && activeProj.glossary.some(g => g.vietnamese.trim().toLowerCase() === cleanVietnamese)) ||
-                                         (cleanVietnamese && completeItems.some(g => g.vietnamese.trim().toLowerCase() === cleanVietnamese));
-                if (vietnameseExists) return;
-
-                completeItems.push({
-                    ...item,
-                    id: `glo_md_${Date.now()}_${idx2}_${Math.random().toString(36).substring(2, 6)}`,
-                    createdAt: item.createdAt || new Date().toISOString()
-                });
-            });
-            if (completeItems.length === 0) return prev;
-            const updated: StoryProject = { ...activeProj, glossary: [...completeItems, ...activeProj.glossary] };
+            const updated = applyAddBatch(prev[idx]);
+            if (!updated) return prev;
             updatedToSave = updated;
 
             const next = [...prev];
@@ -408,6 +431,17 @@ export function useProjects(options?: { legacyHydrationDelayMs?: number }) {
             projectsRef.current = next;
             return next;
         });
+        if (!updatedToSave) {
+            // React 19 defers functional state updaters; mirror existing fallback pattern so IndexedDB save runs.
+            const refProj = projectsRef.current.find(p => p.id === activeProjectId);
+            if (refProj) {
+                const fallbackUpdated = applyAddBatch(refProj);
+                if (fallbackUpdated) {
+                    updatedToSave = fallbackUpdated;
+                    projectsRef.current = projectsRef.current.map(p => p.id === activeProjectId ? fallbackUpdated : p);
+                }
+            }
+        }
         if (updatedToSave) {
             enqueueProjectSave(updatedToSave);
         }

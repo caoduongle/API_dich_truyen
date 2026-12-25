@@ -38,6 +38,8 @@ export interface GlossaryImportPreview {
   conflicts: ImportConflictItem[];
   /** Toàn bộ mục hợp lệ sau khi khử trùng nội bộ tệp (dùng cho chế độ 'replace_all') */
   allValidItems?: Omit<GlossaryItem, 'id'>[];
+  /** Số mục bị lặp cụm chữ Hán ngay trong nội bộ tệp nhập */
+  fileDuplicateCount?: number;
   skippedRows: number;
   warnings: string[];
   rawTextForAiFallback?: string;
@@ -702,8 +704,48 @@ export function parseStructuredGlossaryFile(content: string, fileName: string): 
 }
 
 /**
+ * Chuẩn hóa khóa định danh chữ Hán để so sánh/khử trùng duy nhất giữa mọi luồng nhập từ điển.
+ * Chuyển Phồn thể -> Giản thể, cắt khoảng trắng hai đầu và bỏ khoảng trắng nội bộ.
+ * TUYỆT ĐỐI KHÔNG dùng kết quả này để thay thế chuỗi `chinese` lưu trữ hay hiển thị.
+ */
+export function toCanonicalChineseKey(text: string): string {
+  return canonicalizeHan((text || '').trim()).replace(/\s+/g, '');
+}
+
+/**
+ * Chuẩn hóa an toàn danh sách thuật ngữ nhập vào thông qua buildSafeImportedItem
+ * để phòng chống prototype pollution và bảo đảm đồng nhất giữa nguồn đọc trực tiếp và nguồn AI.
+ */
+export function sanitizeImportedGlossaryItems(
+  parsedItems: Omit<GlossaryItem, 'id'>[]
+): Omit<GlossaryItem, 'id'>[] {
+  if (!Array.isArray(parsedItems) || parsedItems.length === 0) return [];
+  const safeItems: Omit<GlossaryItem, 'id'>[] = [];
+  for (const raw of parsedItems) {
+    if (!raw || typeof raw !== 'object') continue;
+    const built = buildSafeImportedItem({
+      chinese: typeof raw.chinese === 'string' ? raw.chinese : '',
+      pinyin: typeof raw.pinyin === 'string' ? raw.pinyin : undefined,
+      vietnamese: typeof raw.vietnamese === 'string' ? raw.vietnamese : '',
+      type: normalizeGlossaryType(typeof raw.type === 'string' ? raw.type : undefined, 'other'),
+      note: typeof raw.note === 'string' ? raw.note : undefined,
+      variants: Array.isArray(raw.variants)
+        ? raw.variants.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map((v) => v.trim())
+        : undefined,
+      createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : undefined,
+      origin: raw.origin,
+      isPinned: typeof raw.isPinned === 'boolean' ? raw.isPinned : undefined,
+      characterProfile: raw.characterProfile,
+    });
+    if (built) safeItems.push(built);
+  }
+  return safeItems;
+}
+
+/**
  * Compare parsed import items against existing glossary and internal file entries.
- * Identifies clean additions vs conflicts with existingId for overwrite support.
+ * Deduplicates exclusively by canonical Chinese key so distinct Chinese variants/typos
+ * sharing the same Vietnamese translation are always preserved.
  */
 export function analyzeGlossaryImportConflicts(
   parsedItems: Omit<GlossaryItem, 'id'>[],
@@ -712,51 +754,39 @@ export function analyzeGlossaryImportConflicts(
   const cleanItems: Omit<GlossaryItem, 'id'>[] = [];
   const conflicts: ImportConflictItem[] = [];
 
-  const toCanonChKey = (text: string) => canonicalizeHan(text.trim()).replace(/\s+/g, '');
-
   const systemCnMap = new Map<string, GlossaryItem>();
-  const systemViMap = new Map<string, GlossaryItem>();
   existingGlossary.forEach((g) => {
-    const chKey = toCanonChKey(g.chinese);
+    const chKey = toCanonicalChineseKey(g.chinese);
     if (chKey && !systemCnMap.has(chKey)) systemCnMap.set(chKey, g);
-    const viKey = g.vietnamese.trim().toLowerCase();
-    if (viKey && !systemViMap.has(viKey)) systemViMap.set(viKey, g);
   });
 
-  const fileCh = new Map<string, Omit<GlossaryItem, 'id'>>();
-  const fileVi = new Map<string, Omit<GlossaryItem, 'id'>>();
+  // Always track every seen canonical Chinese key in the uploaded file (including rows
+  // matching existingGlossary) so totalParsed = cleanItems + system_chinese + file_duplicate.
+  const seenFileCh = new Set<string>();
 
   parsedItems.forEach((item, idx) => {
     const chinese = item.chinese?.trim();
     const vietnamese = item.vietnamese?.trim();
     if (!chinese || !vietnamese) return;
 
-    const cleanChKey = toCanonChKey(chinese);
-    const cleanViKey = vietnamese.toLowerCase();
-
-    const systemCnMatch = systemCnMap.get(cleanChKey);
-    const systemViMatch = systemViMap.get(cleanViKey);
-    const fileChMatch = fileCh.has(cleanChKey);
-    const fileViMatch = fileVi.has(cleanViKey);
+    const cleanChKey = toCanonicalChineseKey(chinese);
+    if (!cleanChKey) return;
 
     let conflictKind: ImportConflictItem['conflictKind'] | null = null;
     let reason = '';
     let existingItem: GlossaryItem | undefined;
 
-    if (systemCnMatch) {
-      conflictKind = 'system_chinese';
-      existingItem = systemCnMatch;
-      reason = `Trùng từ điển: Chữ gốc '${chinese}' đã có bản dịch là '${systemCnMatch.vietnamese}'.`;
-    } else if (systemViMatch) {
-      conflictKind = 'system_vietnamese';
-      existingItem = systemViMatch;
-      reason = `Trùng định nghĩa: Nghĩa Việt '${vietnamese}' đã được gán cho từ gốc '${systemViMatch.chinese}'.`;
-    } else if (fileChMatch) {
+    if (seenFileCh.has(cleanChKey)) {
       conflictKind = 'file_duplicate';
       reason = `Lặp nội bộ tệp: Chữ Trung '${chinese}' xuất hiện nhiều lần trong tệp nhập.`;
-    } else if (fileViMatch) {
-      conflictKind = 'file_duplicate';
-      reason = `Trùng nội bộ tệp: Nghĩa tiếng Việt '${vietnamese}' bị gán trùng lặp trong tệp nhập.`;
+    } else {
+      seenFileCh.add(cleanChKey);
+      const systemCnMatch = systemCnMap.get(cleanChKey);
+      if (systemCnMatch) {
+        conflictKind = 'system_chinese';
+        existingItem = systemCnMatch;
+        reason = `Trùng từ điển: Chữ gốc '${chinese}' đã có bản dịch là '${systemCnMatch.vietnamese}'.`;
+      }
     }
 
     const normalizedItem: Omit<GlossaryItem, 'id'> = {
@@ -782,8 +812,6 @@ export function analyzeGlossaryImportConflicts(
         },
       });
     } else {
-      fileCh.set(cleanChKey, normalizedItem);
-      fileVi.set(cleanViKey, normalizedItem);
       cleanItems.push(normalizedItem);
     }
   });
@@ -804,26 +832,8 @@ export interface GuidelineStagedGlossaryAction {
 export function prepareFileDeduplicatedItems(
   parsedItems: Omit<GlossaryItem, 'id'>[]
 ): Omit<GlossaryItem, 'id'>[] {
-  if (!Array.isArray(parsedItems) || parsedItems.length === 0) return [];
-  const safeItems: Omit<GlossaryItem, 'id'>[] = [];
-  for (const raw of parsedItems) {
-    if (!raw || typeof raw !== 'object') continue;
-    const built = buildSafeImportedItem({
-      chinese: typeof raw.chinese === 'string' ? raw.chinese : '',
-      pinyin: typeof raw.pinyin === 'string' ? raw.pinyin : undefined,
-      vietnamese: typeof raw.vietnamese === 'string' ? raw.vietnamese : '',
-      type: normalizeGlossaryType(typeof raw.type === 'string' ? raw.type : undefined, 'other'),
-      note: typeof raw.note === 'string' ? raw.note : undefined,
-      variants: Array.isArray(raw.variants)
-        ? raw.variants.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map((v) => v.trim())
-        : undefined,
-      createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : undefined,
-      origin: raw.origin,
-      isPinned: typeof raw.isPinned === 'boolean' ? raw.isPinned : undefined,
-      characterProfile: raw.characterProfile,
-    });
-    if (built) safeItems.push(built);
-  }
+  const safeItems = sanitizeImportedGlossaryItems(parsedItems);
+  if (safeItems.length === 0) return [];
   const { cleanItems } = analyzeGlossaryImportConflicts(safeItems, []);
   return cleanItems;
 }
@@ -837,13 +847,14 @@ export function mergeImportedGlossaryForProject(
   incomingItems: Omit<GlossaryItem, 'id'>[],
   mode: 'replace' | 'merge'
 ): GlossaryItem[] {
-  if (!Array.isArray(incomingItems) || incomingItems.length === 0) {
+  const safeIncoming = sanitizeImportedGlossaryItems(incomingItems);
+  if (safeIncoming.length === 0) {
     return existingGlossary;
   }
 
   const nowBase = Date.now();
   const baseList = mode === 'replace' ? [] : existingGlossary;
-  const { cleanItems } = analyzeGlossaryImportConflicts(incomingItems, baseList);
+  const { cleanItems } = analyzeGlossaryImportConflicts(safeIncoming, baseList);
   const newItems: GlossaryItem[] = cleanItems.map((item, idx) => ({
     ...item,
     id: `glo_md_${nowBase}_${idx}`,

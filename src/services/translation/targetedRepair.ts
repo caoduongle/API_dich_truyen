@@ -31,6 +31,7 @@ import {
   isChapterTitleLine,
   isCleanVietnameseChapterTitle,
   isPlaceholderChapterTitle,
+  reconcileTranslatedChapterTitleNumber,
   stripTitleDecorators,
 } from '../../lib/chapterTitle';
 import {
@@ -439,11 +440,26 @@ export async function repairChapterCriticalIssuesDirect(
       : metaTitleSeed &&
         isCleanVietnameseChapterTitle(metaTitleSeed) &&
         (!srcHasHanTitle || metaHasSubtitle || !hasAiCreds)
-      ? metaTitleSeed
+      ? (srcTitleSeed
+          ? reconcileTranslatedChapterTitleNumber(metaTitleSeed, srcTitleSeed)
+          : metaTitleSeed)
       : '';
   const chineseTitleSeed =
     srcTitleSeed || metaTitleSeed || (line0IsHanTitle ? spans[0].trimmed : '') || '';
-  const canRepairTitleDeterministically = needsTitleRepair && Boolean(cleanDeterministicTitle);
+  const hasInitNumberMismatch = initTitleIntegrityIssues.some((t) => t.type === 'mistranslation');
+  const deterministicNumberReconciledTitle = (() => {
+    if (!hasInitNumberMismatch || spans.length === 0 || !isChapterTitleLine(spans[0].trimmed) || !chineseTitleSeed) {
+      return '';
+    }
+    const candidate = reconcileTranslatedChapterTitleNumber(spans[0].trimmed, chineseTitleSeed);
+    return candidate !== spans[0].trimmed &&
+      countHanCharacters(candidate) === 0 &&
+      isCleanVietnameseChapterTitle(candidate)
+      ? candidate
+      : '';
+  })();
+  const canRepairTitleDeterministically =
+    needsTitleRepair && Boolean(cleanDeterministicTitle || deterministicNumberReconciledTitle);
 
   // Nhóm các lỗi cần sửa theo paragraphIndex (loại trừ lỗi cấu trúc và lỗi [Tiêu đề chương] để tránh viết đè đoạn thân)
   const issuesByParagraph = new Map<number, Array<{ issueIdx: number; issue: DirectQaCritiqueIssue }>>();
@@ -468,7 +484,8 @@ export async function repairChapterCriticalIssuesDirect(
   }
 
   const hasRepairableTitleIssue =
-    needsTitleRepair && Boolean(cleanDeterministicTitle || (chineseTitleSeed && hasAiCreds));
+    needsTitleRepair &&
+    Boolean(cleanDeterministicTitle || deterministicNumberReconciledTitle || (chineseTitleSeed && hasAiCreds));
 
   if (
     (issuesByParagraph.size === 0 &&
@@ -1042,11 +1059,24 @@ export async function repairChapterCriticalIssuesDirect(
       !postBodyTitle &&
       Boolean(cleanDeterministicTitle);
 
+    const isNumberMismatchOnTitle = liveTitleDefects[0]?.type === 'mistranslation';
+    const liveNumberReconciledTitle =
+      isNumberMismatchOnTitle && postBodyTitle && chineseTitleSeed
+        ? (() => {
+            const candidate = reconcileTranslatedChapterTitleNumber(postBodyTitle, chineseTitleSeed);
+            return candidate !== postBodyTitle &&
+              countHanCharacters(candidate) === 0 &&
+              isCleanVietnameseChapterTitle(candidate)
+              ? candidate
+              : '';
+          })()
+        : '';
+
     if (
       (liveTitleDefects.length > 0 || explicitMissingFallback) &&
-      (cleanDeterministicTitle || (chineseTitleSeed && hasAiCreds))
+      (liveNumberReconciledTitle || cleanDeterministicTitle || (chineseTitleSeed && hasAiCreds))
     ) {
-      let resolvedTitle = cleanDeterministicTitle;
+      let resolvedTitle = liveNumberReconciledTitle || cleanDeterministicTitle;
       if (!resolvedTitle && chineseTitleSeed && hasAiCreds) {
         const safeSeed = sanitizePromptInput(chineseTitleSeed)
           .replace(/[\r\n]+/g, ' ')
@@ -1093,12 +1123,16 @@ export async function repairChapterCriticalIssuesDirect(
               .replace(/[\r\n]+/g, ' ')
               .trim()
           );
+          const reconciledCandidate =
+            candidateTitle && chineseTitleSeed
+              ? reconcileTranslatedChapterTitleNumber(candidateTitle, chineseTitleSeed)
+              : candidateTitle;
           if (
-            candidateTitle &&
-            countHanCharacters(candidateTitle) === 0 &&
-            isCleanVietnameseChapterTitle(candidateTitle)
+            reconciledCandidate &&
+            countHanCharacters(reconciledCandidate) === 0 &&
+            isCleanVietnameseChapterTitle(reconciledCandidate)
           ) {
-            resolvedTitle = candidateTitle;
+            resolvedTitle = reconciledCandidate;
           }
         } catch (titleErr: any) {
           if (titleErr?.name === 'AbortError' || signal?.aborted || isQuotaExhaustedError(titleErr)) {
@@ -1110,13 +1144,14 @@ export async function repairChapterCriticalIssuesDirect(
       if (resolvedTitle) {
         const latestSpans = scanParagraphSpans(repairedTranslatedText);
         const isHanLeakOnTitle = liveTitleDefects[0]?.type === 'raw_leak';
-        if (isHanLeakOnTitle && latestSpans.length > 0 && isChapterTitleLine(latestSpans[0].trimmed)) {
+        const replaceInPlace = isHanLeakOnTitle || isNumberMismatchOnTitle;
+        if (replaceInPlace && latestSpans.length > 0 && isChapterTitleLine(latestSpans[0].trimmed)) {
           repairedTranslatedText =
             repairedTranslatedText.slice(0, latestSpans[0].start) +
             resolvedTitle +
             repairedTranslatedText.slice(latestSpans[0].end);
           repairedTitleCount = 1;
-        } else if (!isHanLeakOnTitle) {
+        } else if (!replaceInPlace) {
           repairedTranslatedText =
             latestSpans.length > 0
               ? `${resolvedTitle}\n\n${repairedTranslatedText.trimStart()}`

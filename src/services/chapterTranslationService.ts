@@ -14,6 +14,7 @@ import {
   calculateTextSimilarity,
 } from '../lib/text';
 import {
+  ensureChapterNumberMatchesSource,
   ensureChapterTitlePreserved,
   ensureSourceTextIncludesChapterTitle,
   extractChapterTitle,
@@ -251,7 +252,13 @@ export async function executeSingleChapterTranslation({
     chapter.sourceText,
     sanitizedChapterTitle
   ).effectiveSourceText;
-  const effectivePhase1Input = hasProcessedText
+  const sourceHasExplicitTitle = Boolean(extractChapterTitle(chapter.sourceText));
+  const processedHeaderCorrupted =
+    hasProcessedText &&
+    sourceHasExplicitTitle &&
+    !extractChapterTitle(chapter.processedSourceText || '');
+  const useProcessedForPhase1 = hasProcessedText && !processedHeaderCorrupted;
+  const effectivePhase1Input = useProcessedForPhase1
     ? ensureSourceTextIncludesChapterTitle(
         chapter.processedSourceText || '',
         sanitizedChapterTitle
@@ -306,7 +313,11 @@ export async function executeSingleChapterTranslation({
 
   if (canReuseRaw) {
     addLog(`${logPrefix} [Chuốt lại từ bản thô] Phát hiện bản dịch thô hợp lệ (${rawCandidate.length} ký tự). Bỏ qua Giai đoạn 1 và tiến hành chuốt văn phong...`, 'info');
-    firstDraft = rawCandidate;
+    firstDraft = ensureChapterNumberMatchesSource(
+      effectiveRawSourceText,
+      rawCandidate,
+      sanitizedChapterTitle
+    );
     hasFreshRaw = false;
     rawComplianceIssues = runDeterministicTranslationChecks({
       sourceText: effectiveRawSourceText,
@@ -319,12 +330,12 @@ export async function executeSingleChapterTranslation({
     if (autoTranslateMode === 'repolish' && hasRawTranslation && isRawTruncated) {
       addLog(`${logPrefix} [Cảnh báo toàn vẹn] Bản dịch thô hiện tại có dấu hiệu bị cụt (${rawCandidate.length} ký tự vs ${chapter.sourceText.length} ký tự gốc). Tự động dịch thô lại mới từ đầu để bảo đảm tính toàn vẹn...`, 'warn');
     } else if (autoTranslateMode === 'from_scratch') {
-      addLog(`${logPrefix} [Dịch từ đầu] Đang dịch thô mới trực tiếp từ văn bản gốc tiếng Trung (Giai đoạn 1)...${hasProcessedText ? ' (Sử dụng văn bản đã quét từ điển)' : ''}`, 'gemini');
+      addLog(`${logPrefix} [Dịch từ đầu] Đang dịch thô mới trực tiếp từ văn bản gốc tiếng Trung (Giai đoạn 1)...${useProcessedForPhase1 ? ' (Sử dụng văn bản đã quét từ điển)' : ''}`, 'gemini');
     } else {
       const providerNote = isOpenAIMode
         ? `${OPENAI_COMPATIBLE_PRESETS[providerConfig.presetId]?.label || 'OpenAI-compatible'} (${providerConfig.model})`
         : 'Gemini API cá nhân';
-      addLog(`${logPrefix} Đang dịch thô trực tiếp qua ${providerNote} (Giai đoạn 1)...${hasProcessedText ? ' (Sử dụng văn bản đã quét từ điển)' : ''}`, 'gemini');
+      addLog(`${logPrefix} Đang dịch thô trực tiếp qua ${providerNote} (Giai đoạn 1)...${useProcessedForPhase1 ? ' (Sử dụng văn bản đã quét từ điển)' : ''}`, 'gemini');
     }
     let rawData: { rawTranslation: string; discoveredEntities?: DiscoveredEntity[]; successKeyIndex?: number; isPartial?: boolean };
 
@@ -386,6 +397,11 @@ export async function executeSingleChapterTranslation({
     if (isCleanVietnameseChapterTitle(sanitizedChapterTitle) && !extractChapterTitle(firstDraft)) {
       firstDraft = ensureChapterTitlePreserved(stripTitleDecorators(sanitizedChapterTitle), firstDraft);
     }
+    firstDraft = ensureChapterNumberMatchesSource(
+      effectiveRawSourceText,
+      firstDraft,
+      sanitizedChapterTitle
+    );
     hasFreshRaw = true;
     rawHasPartialFallback = Boolean(rawData.isPartial);
     if (typeof rawData.successKeyIndex === 'number') {
@@ -552,7 +568,11 @@ export async function executeSingleChapterTranslation({
       effectivePolished = mergeResult.mergedPolishedText || candidatePolished;
     }
 
-    currentTextToPolish = effectivePolished;
+    currentTextToPolish = ensureChapterNumberMatchesSource(
+      effectiveRawSourceText,
+      effectivePolished,
+      sanitizedChapterTitle
+    );
     lastPolishIsPartial = Boolean(polishData.isPartial);
 
     // Kiểm tra độ tương đồng và phát hiện hội tụ từ lượt 2 trở đi
@@ -704,10 +724,20 @@ export async function executeSingleChapterTranslation({
   }
 
   // ── Lưu kết quả ──
-  const cleanRaw = hasFreshRaw
-    ? separateChapterTitleAndBody(firstDraft)
-    : (chapter.rawTranslation || separateChapterTitleAndBody(firstDraft));
-  const cleanPolished = currentTextToPolish ? separateChapterTitleAndBody(currentTextToPolish) : '';
+  const cleanRaw = ensureChapterNumberMatchesSource(
+    effectiveRawSourceText,
+    hasFreshRaw
+      ? separateChapterTitleAndBody(firstDraft)
+      : (chapter.rawTranslation || separateChapterTitleAndBody(firstDraft)),
+    sanitizedChapterTitle
+  );
+  const cleanPolished = currentTextToPolish
+    ? ensureChapterNumberMatchesSource(
+        effectiveRawSourceText,
+        separateChapterTitleAndBody(currentTextToPolish),
+        sanitizedChapterTitle
+      )
+    : '';
 
   const paragraphs = chapter.sourceText.split(/\n+/).map((l) => l.trim()).filter((l) => l.length > 0);
   const translatedLines = cleanPolished

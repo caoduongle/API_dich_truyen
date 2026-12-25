@@ -23,6 +23,10 @@ import {
   isChapterTitleLine,
 } from '../../lib/text';
 import { validateAndSnapBackEntities } from '../../lib/sinoNormalize';
+import {
+  buildFallbackVietnameseTitle,
+  ensureChapterNumberMatchesSource,
+} from '../../lib/chapterTitle';
 import { substituteGlossaryTermsSafely } from '../../lib/glossaryMatch';
 import { GlossaryItem } from '../../types';
 import {
@@ -125,7 +129,21 @@ export function fallbackSinoVietnameseLine(
   glossary: GlossaryItem[] = []
 ): string {
   const unbracketed = (line || '').replace(/\[([^\]]+)\]/g, '$1');
+  const lines = unbracketed.split('\n');
+  const firstNonEmptyIdx = lines.findIndex((l) => l.trim().length > 0);
+  const hasChineseHeader =
+    firstNonEmptyIdx >= 0 &&
+    isChapterTitleLine(lines[firstNonEmptyIdx].trim()) &&
+    countChineseCharacters(lines[firstNonEmptyIdx].trim()) > 0;
+  const headerReplacement = hasChineseHeader
+    ? buildFallbackVietnameseTitle(lines[firstNonEmptyIdx].trim(), 1)
+    : null;
+
   if (!Array.isArray(glossary) || glossary.length === 0) {
+    if (headerReplacement !== null && firstNonEmptyIdx >= 0) {
+      lines[firstNonEmptyIdx] = headerReplacement;
+      return lines.join('\n');
+    }
     return unbracketed;
   }
 
@@ -138,7 +156,15 @@ export function fallbackSinoVietnameseLine(
     minHanLength: 2,
   });
 
-  return substitutedText.replace(/\[([^\]]+)\]/g, '$1');
+  const rescued = substitutedText.replace(/\[([^\]]+)\]/g, '$1');
+  if (headerReplacement !== null && firstNonEmptyIdx >= 0) {
+    const rescuedLines = rescued.split('\n');
+    if (firstNonEmptyIdx < rescuedLines.length) {
+      rescuedLines[firstNonEmptyIdx] = headerReplacement;
+      return rescuedLines.join('\n');
+    }
+  }
+  return rescued;
 }
 
 /**
@@ -316,6 +342,10 @@ export async function callRawDirectCore(
   }
 
   finalRawTranslation = separateChapterTitleAndBody(finalRawTranslation);
+  finalRawTranslation = ensureChapterNumberMatchesSource(
+    params.rawSourceText || text,
+    finalRawTranslation
+  );
   finalRawTranslation = stripDuplicatedContinuityOverlap(
     finalRawTranslation,
     params.continuity?.previousTranslationTail
@@ -526,7 +556,10 @@ export async function rawWithContentSplitDirect(
       accumulatedTelemetry.executionDurationMs = Date.now() - callStartTime;
 
       return {
-        rawTranslation: separateChapterTitleAndBody(translatedChunks.join('\n\n').trim()),
+        rawTranslation: ensureChapterNumberMatchesSource(
+          params.rawSourceText || text,
+          separateChapterTitleAndBody(translatedChunks.join('\n\n').trim())
+        ),
         discoveredEntities: discoveredEntitiesAll,
         successKeyIndex: lastSuccessKey,
         isPartial: anyPartial,
@@ -608,6 +641,10 @@ export async function rawWithContentSplitDirect(
             if (orderedParagraphs.every((p) => p.length > 0)) {
               let stitched = orderedParagraphs.join('\n\n');
               stitched = separateChapterTitleAndBody(stitched);
+              stitched = ensureChapterNumberMatchesSource(
+                params.rawSourceText || text,
+                stitched
+              );
               stitched = normalizeTranslatedPunctuation(stitched);
               stitched = realignParagraphStructure(text, stitched);
               validateTranslationOutput(stitched);
@@ -753,7 +790,10 @@ export async function rawWithContentSplitDirect(
         accumulatedTelemetry.executionDurationMs = Date.now() - callStartTime;
 
         return {
-          rawTranslation: separateChapterTitleAndBody(translatedChunks.join('\n\n').trim()),
+          rawTranslation: ensureChapterNumberMatchesSource(
+            params.rawSourceText || text,
+            separateChapterTitleAndBody(translatedChunks.join('\n\n').trim())
+          ),
           discoveredEntities: discoveredEntitiesAll,
           successKeyIndex: lastSuccessKey,
           isPartial: anyPartial,
@@ -778,7 +818,10 @@ export async function rawWithContentSplitDirect(
     terminalTelemetry.executionDurationMs = Date.now() - callStartTime;
 
     return {
-      rawTranslation: separateChapterTitleAndBody(rescuedText.trim()),
+      rawTranslation: ensureChapterNumberMatchesSource(
+        params.rawSourceText || text,
+        separateChapterTitleAndBody(rescuedText.trim())
+      ),
       discoveredEntities: [],
       successKeyIndex: startKeyIndex,
       isPartial: true,
