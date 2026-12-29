@@ -948,6 +948,9 @@ function partitionItems(items: string[], targetParts: number, delimiter: string)
 }
 
 function splitLongParagraph(text: string, targetParts: number): string[] {
+  if (targetParts <= 1) {
+    return [text];
+  }
   if (targetParts === 2) {
     const splitIdx = findSplitPoint(text);
     const p1 = text.substring(0, splitIdx).trim();
@@ -956,17 +959,18 @@ function splitLongParagraph(text: string, targetParts: number): string[] {
     return [text];
   }
 
+  const safeTargetParts = Math.min(Math.floor(targetParts), Math.max(2, Math.floor(text.length / 2)));
   const cuts: number[] = [];
-  const targets = [text.length * (1 / 3), text.length * (2 / 3)];
+  const range = Math.max(1, Math.floor(text.length / (safeTargetParts * 2.5)));
 
-  for (let t = 0; t < targets.length; t++) {
-    const targetIdx = Math.floor(targets[t]);
-    const range = Math.floor(text.length * 0.15);
+  for (let k = 0; k < safeTargetParts - 1; k++) {
+    const targetIdx = Math.floor((text.length * (k + 1)) / safeTargetParts);
     let bestIdx = -1;
     let minDiff = Infinity;
 
     for (let i = targetIdx - range; i <= targetIdx + range; i++) {
       if (i <= 0 || i >= text.length) continue;
+      if (isIndexInsideProtectedToken(text, i)) continue;
       const ch = text[i];
       if (ch === '.' || ch === '。' || ch === '?' || ch === '？' || ch === '!' || ch === '！' || ch === '…') {
         const diff = Math.abs(i - targetIdx);
@@ -980,6 +984,7 @@ function splitLongParagraph(text: string, targetParts: number): string[] {
     if (bestIdx === -1) {
       for (let i = targetIdx - range; i <= targetIdx + range; i++) {
         if (i <= 0 || i >= text.length) continue;
+        if (isIndexInsideProtectedToken(text, i)) continue;
         const ch = text[i];
         if (ch === ' ' || ch === '\t' || ch === ',' || ch === '，' || ch === ';' || ch === '；') {
           const diff = Math.abs(i - targetIdx);
@@ -991,15 +996,30 @@ function splitLongParagraph(text: string, targetParts: number): string[] {
       }
     }
 
-    cuts.push(bestIdx !== -1 ? bestIdx : targetIdx);
+    const rawCut = bestIdx !== -1 ? bestIdx : targetIdx;
+    const safeCut = adjustSplitPointOutsideProtected(text, rawCut);
+    const prevCut = cuts.length > 0 ? cuts[cuts.length - 1] : 0;
+    if (safeCut > prevCut && safeCut < text.length) {
+      cuts.push(safeCut);
+    }
   }
 
   cuts.sort((a, b) => a - b);
-  const p1 = text.substring(0, cuts[0]).trim();
-  const p2 = text.substring(cuts[0], cuts[1]).trim();
-  const p3 = text.substring(cuts[1]).trim();
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const cut of cuts) {
+    if (cut <= cursor || cut >= text.length) continue;
+    const segment = text.substring(cursor, cut).trim();
+    if (segment) {
+      parts.push(segment);
+      cursor = cut;
+    }
+  }
+  const tail = text.substring(cursor).trim();
+  if (tail) {
+    parts.push(tail);
+  }
 
-  const parts = [p1, p2, p3].filter(p => p.length > 0);
   return parts.length >= 2 ? parts : [text];
 }
 

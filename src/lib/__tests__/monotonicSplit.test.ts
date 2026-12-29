@@ -4,7 +4,9 @@ import {
   isIndexInsideProtectedToken,
   adjustSplitPointOutsideProtected,
   splitTextAdaptively,
+  verifySourceCoverage,
 } from '../text';
+import { mapWithConcurrencyLimit } from '../concurrency';
 
 describe('Monotonic Split & Bracket Protection (Spec 162 US3)', () => {
   describe('isIndexInsideProtectedToken', () => {
@@ -66,6 +68,48 @@ describe('Monotonic Split & Bracket Protection (Spec 162 US3)', () => {
       expect(parts.length).toBe(2);
       expect(parts[0]).toContain('Đoạn văn mở đầu');
       expect(parts[1]).toContain('Đoạn văn thứ tư');
+    });
+
+    it('splits a single long paragraph into 3 and 4 parts while protecting [...] tokens and 100% coverage', () => {
+      const longPara =
+        'Lâm Uyên đứng trên đỉnh núi cổ nhìn xuống biển mây cuồn cuộn phía dưới, trong tay nắm chặt [Thiên Lôi Phá Diệt Kiếm]. ' +
+        'Gió lạnh từ phương bắc thổi tới mang theo hơi thở của trận chiến ngàn năm trước, từng ký ức xa xăm lại ùa về trong tâm trí hắn. ' +
+        'Phía xa vọng lại tiếng chuông đồng trầm đục vang dội khắp thung lũng [U Minh Cổ Cốc], báo hiệu thời khắc mở cửa bí cảnh sắp đến. ' +
+        'Hắn hít sâu một hơi rồi bước xuống bậc đá rêu phong, ánh mắt kiên định hướng về phía ánh sáng vàng rực nơi chân trời xa.';
+
+      for (const targetParts of [3, 4]) {
+        const parts = splitTextAdaptively(longPara, targetParts);
+        expect(parts.length).toBe(targetParts);
+        expect(verifySourceCoverage(longPara, parts).isComplete).toBe(true);
+        for (const p of parts) {
+          expect(p.trim().length).toBeGreaterThan(0);
+          expect((p.match(/\[/g) || []).length).toBe((p.match(/\]/g) || []).length);
+        }
+      }
+    });
+  });
+
+  describe('mapWithConcurrencyLimit order & snapshot isolation (Feature 184)', () => {
+    it('preserves exact [A, B, C, D] order even when tasks complete in reverse order D -> C -> B -> A and input mutates externally', async () => {
+      const delays = [40, 30, 15, 5];
+      for (const limit of [1, 2, 4]) {
+        const input = ['A', 'B', 'C', 'D'];
+        const completionOrder: string[] = [];
+        const promise = mapWithConcurrencyLimit(input, limit, async (item, idx) => {
+          await new Promise((r) => setTimeout(r, delays[idx]));
+          completionOrder.push(item);
+          return `${item}:${idx}`;
+        });
+        // Mutate caller array right after launch — snapshot must shield worker inputs
+        input[0] = 'X';
+        input[3] = 'Y';
+
+        const results = await promise;
+        expect(results).toEqual(['A:0', 'B:1', 'C:2', 'D:3']);
+        if (limit === 4) {
+          expect(completionOrder).toEqual(['D', 'C', 'B', 'A']);
+        }
+      }
     });
   });
 });

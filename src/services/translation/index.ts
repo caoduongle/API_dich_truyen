@@ -16,3 +16,4 @@ export * from './paragraphAnchor';
 export * from './defectClassifier';
 export * from './paragraphAlignment';
 export * from './autoReviewRepair';
+export * from './chunkMergeIntegrity';

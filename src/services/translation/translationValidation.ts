@@ -41,6 +41,7 @@ import {
   checkStructureParityIssues,
   extractParagraphSignature,
 } from './structureParity';
+import { detectCrossBlockDuplicationInMergedText } from './chunkMergeIntegrity';
 
 /**
  * Trích xuất ngữ cảnh liên tục tối đa 1-2 đoạn cuối từ chương liền trước (đã được dịch) (FR-007).
@@ -464,6 +465,43 @@ export function checkChapterTitleIntegrity(params: {
 }
 
 /**
+ * Kiểm tra tất định lỗi lặp nguyên khối giữa hai đoạn có nguyên tác khác nhau (Feature 184).
+ * Tái dùng `type: 'repetition'` của defectClassifier & targetedRepair.
+ */
+export function checkDuplicateBlockOverwriteIssues(params: {
+  sourceText: string;
+  translatedText: string;
+  glossary?: GlossaryItem[];
+  isPartialFallback?: boolean;
+}): DirectQaCritiqueIssue[] {
+  if (!params.sourceText?.trim() || !params.translatedText?.trim()) {
+    return [];
+  }
+  const anomalies = detectCrossBlockDuplicationInMergedText(
+    params.sourceText,
+    params.translatedText,
+    params.glossary
+  );
+  if (anomalies.length === 0) return [];
+
+  const targetParas = splitNonEmptyParagraphs(params.translatedText);
+  return anomalies.map((a) => {
+    const peerIdx =
+      a.primarySuspectParagraphIndex === a.firstParagraphIndex
+        ? a.secondParagraphIndex
+        : a.firstParagraphIndex;
+    return {
+      type: 'repetition',
+      severity: 'critical',
+      targetText: targetParas[a.primarySuspectParagraphIndex] || a.matchedExcerpt,
+      description: `[Lặp khối phân đoạn] Đoạn ${a.primarySuspectParagraphIndex + 1} bị lặp nguyên khối với đoạn ${peerIdx + 1} dù nguyên tác khác nhau.`,
+      paragraphIndex: a.primarySuspectParagraphIndex,
+      source: 'deterministic',
+    };
+  });
+}
+
+/**
  * Kiểm tra tất định tuân thủ từ điển và nhất quán đại từ nhân vật theo từng đoạn văn (FR-005, FR-009).
  * Nếu isPartialFallback === true, trả về mảng rỗng để tránh báo lỗi giả trên đoạn dùng phiên âm dự phòng.
  */
@@ -476,7 +514,14 @@ export function runDeterministicTranslationChecks(params: {
   chapterTitle?: string;
 }): DirectQaCritiqueIssue[] {
   if (params.isPartialFallback) {
-    return [];
+    if (!params.includeStructureParity) {
+      return [];
+    }
+    return checkDuplicateBlockOverwriteIssues({
+      sourceText: params.sourceText,
+      translatedText: params.translatedText,
+      glossary: params.glossary,
+    });
   }
   const titleIssues =
     params.includeStructureParity || Boolean(params.chapterTitle)
@@ -507,6 +552,12 @@ export function runDeterministicTranslationChecks(params: {
     ...checkStructureParityIssues({
       sourceText: params.sourceText,
       translatedText: params.translatedText,
+      isPartialFallback: params.isPartialFallback,
+    }),
+    ...checkDuplicateBlockOverwriteIssues({
+      sourceText: params.sourceText,
+      translatedText: params.translatedText,
+      glossary: params.glossary,
       isPartialFallback: params.isPartialFallback,
     }),
   ];
@@ -1258,6 +1309,7 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
     msg.includes('UNTRANSLATED_CHINESE_LEFTOVER') ||
     msg.includes('POLISH_TRUNCATION_DETECTED') ||
     msg.includes('PARAGRAPH_STRUCTURE_DIVERGENCE') ||
+    msg.includes('CHUNK_OVERWRITE_DETECTED') ||
     msg.includes('phản hồi rỗng') ||
     msg.includes('kết quả trả về trống') ||
     msg.includes('EMPTY_RESPONSE');

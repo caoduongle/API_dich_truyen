@@ -119,13 +119,17 @@ export function splitBilingualAdaptively(
       const estRaw = estimateTokenCount(rawSlice);
       const paraTokens = Math.max(estSrc, estRaw);
 
-      if (currentTokens + paraTokens > maxTokensPerChunk && currentSrcStart < i) {
+      const lastRawEnd = chunks.length === 0 ? 0 : chunks[chunks.length - 1].rawParagraphRange.end;
+      const canCutRaw =
+        rawParas.length === sourceParas.length ||
+        (currentRawStart > lastRawEnd && currentRawStart < rawParas.length);
+
+      if (currentTokens + paraTokens > maxTokensPerChunk && currentSrcStart < i && canCutRaw) {
         // Cắt chunk trước đoạn văn `i`
         const chunkSrcEnd = i;
         const chunkRawEnd = currentRawStart;
 
         const chunkSrcText = sourceParas.slice(currentSrcStart, chunkSrcEnd).join('\n\n');
-        const lastRawEnd = chunks.length === 0 ? 0 : chunks[chunks.length - 1].rawParagraphRange.end;
         const chunkRawText = rawParas.slice(lastRawEnd, chunkRawEnd).join('\n\n');
 
         chunks.push({
@@ -188,16 +192,23 @@ export function splitBilingualAdaptively(
   let prevRawEnd = 0;
 
   for (let i = 0; i < parts; i++) {
+    const remainingAfter = parts - 1 - i;
     const srcStart = prevSrcEnd;
     const srcEnd = i === parts - 1
       ? sourceParas.length
-      : Math.min(sourceParas.length, Math.max(srcStart + 1, Math.round(((i + 1) * sourceParas.length) / parts)));
+      : Math.min(
+          sourceParas.length - remainingAfter,
+          Math.max(srcStart + 1, Math.round(((i + 1) * sourceParas.length) / parts))
+        );
     prevSrcEnd = srcEnd;
 
     const rawStart = prevRawEnd;
     const rawEnd = i === parts - 1
       ? rawParas.length
-      : Math.min(rawParas.length, Math.max(rawStart + 1, Math.round(((i + 1) * rawParas.length) / parts)));
+      : Math.min(
+          rawParas.length - remainingAfter,
+          Math.max(rawStart + 1, Math.round(((i + 1) * rawParas.length) / parts))
+        );
     prevRawEnd = rawEnd;
 
     const srcChunkText = sourceParas.slice(srcStart, srcEnd).join('\n\n').trim();

@@ -295,5 +295,71 @@ describe('classifyTranslationOutcome', () => {
       });
       expect(matching17).toHaveLength(0);
     });
+
+    it('Feature 184: classifies CHUNK_OVERWRITE_DETECTED as split-retryable and emits deterministic repetition issue for C, B, C', () => {
+      const outcome = classifyTranslationOutcome(
+        new Error('CHUNK_OVERWRITE_DETECTED: Phát hiện lặp nguyên khối.')
+      );
+      expect(outcome.type).toBe('RETRYABLE');
+      expect(outcome.isRetryable).toBe(true);
+      expect(outcome.canSplitRetry).toBe(true);
+      expect(outcome.isContentBlocked).toBe(false);
+
+      const srcA = '第一段描写北风呼啸着穿过古老的石桥，林渊握紧长剑站在桥头沉思良久，远方传来战鼓声。';
+      const srcB = '第二段讲述城门缓缓开启，无数银甲守卫列队走出，广场上的人们屏住呼吸静静注视着这一切。';
+      const srcC = '第三段刻画夜幕降临后的幽暗密林，篝火微弱跳动，苏璃低声提醒众人小心潜伏的妖兽。';
+      const outB = 'Đoạn thứ hai kể về cánh cổng thành mở rộng, vô số thị vệ giáp bạc xếp hàng bước ra khiến đám đông nín thở.';
+      const outC = 'Đoạn thứ ba khắc họa khu rừng rậm u ám khi màn đêm buông xuống, lửa trại leo lét và Tô Ly nhắc mọi người đề phòng yêu thú.';
+
+      const glossary = [
+        { id: 'g1', chinese: '林渊', pinyin: 'Lâm Uyên', vietnamese: 'Lâm Uyên', type: 'character' as const, note: '' },
+        { id: 'g2', chinese: '苏璃', pinyin: 'Tô Ly', vietnamese: 'Tô Ly', type: 'character' as const, note: '' },
+      ];
+
+      const issues = runDeterministicTranslationChecks({
+        sourceText: [srcA, srcB, srcC].join('\n\n'),
+        translatedText: [outC, outB, outC].join('\n\n'),
+        glossary,
+        includeStructureParity: true,
+      });
+
+      const repIssues = issues.filter((i) => i.type === 'repetition');
+      expect(repIssues).toHaveLength(1);
+      expect(repIssues[0].severity).toBe('critical');
+      expect(repIssues[0].source).toBe('deterministic');
+      expect(repIssues[0].paragraphIndex).toBe(0);
+
+      // Must STILL emit repetition critical issue even when isPartialFallback: true with includeStructureParity: true
+      const partialParityIssues = runDeterministicTranslationChecks({
+        sourceText: [srcA, srcB, srcC].join('\n\n'),
+        translatedText: [outC, outB, outC].join('\n\n'),
+        glossary,
+        includeStructureParity: true,
+        isPartialFallback: true,
+      });
+      const partialRepIssues = partialParityIssues.filter((i) => i.type === 'repetition');
+      expect(partialRepIssues).toHaveLength(1);
+      expect(partialRepIssues[0].severity).toBe('critical');
+      expect(partialRepIssues[0].paragraphIndex).toBe(0);
+
+      // Without includeStructureParity, isPartialFallback: true keeps returning empty
+      const partialNoParity = runDeterministicTranslationChecks({
+        sourceText: [srcA, srcB, srcC].join('\n\n'),
+        translatedText: [outC, outB, outC].join('\n\n'),
+        glossary,
+        includeStructureParity: false,
+        isPartialFallback: true,
+      });
+      expect(partialNoParity).toEqual([]);
+
+      // No false positive on natural short dialogue repetition
+      const shortClean = runDeterministicTranslationChecks({
+        sourceText: '“走吧。”\n\n他停下。\n\n“我们走吧。”',
+        translatedText: '"Đi thôi."\n\nHắn dừng lại.\n\n"Đi thôi."',
+        glossary: [],
+        includeStructureParity: true,
+      });
+      expect(shortClean.filter((i) => i.type === 'repetition')).toHaveLength(0);
+    });
   });
 });

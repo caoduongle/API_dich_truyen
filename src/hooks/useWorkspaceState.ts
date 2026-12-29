@@ -218,6 +218,20 @@ export function useWorkspaceState({
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isTranslating, setIsTranslating] = useState(false);
   const [isPolishing, setIsPolishing] = useState(false);
+  const rawRequestSeqRef = useRef<number>(0);
+  const polishRequestSeqRef = useRef<number>(0);
+  const rawAbortControllerRef = useRef<AbortController | null>(null);
+  const polishAbortControllerRef = useRef<AbortController | null>(null);
+  const abortActiveTranslations = useCallback(() => {
+    rawAbortControllerRef.current?.abort();
+    rawAbortControllerRef.current = null;
+    polishAbortControllerRef.current?.abort();
+    polishAbortControllerRef.current = null;
+    rawRequestSeqRef.current++;
+    polishRequestSeqRef.current++;
+    setIsTranslating(false);
+    setIsPolishing(false);
+  }, []);
   const [copiedRaw, setCopiedRaw] = useState(false);
   const [copiedPolished, setCopiedPolished] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -355,6 +369,7 @@ export function useWorkspaceState({
   // Load a chapter from history when loadedChapter changes
   useEffect(() => {
     if (loadedChapter) {
+      abortActiveTranslations();
       setCurrentChapterId(loadedChapter.id);
       setChapterTitle(loadedChapter.title);
       setSourceText(loadedChapter.sourceText);
@@ -385,7 +400,7 @@ export function useWorkspaceState({
 
       onClearLoadedChapter?.();
     }
-  }, [loadedChapter, crdt]);
+  }, [loadedChapter, crdt, abortActiveTranslations]);
 
   const handleOpenEditModal = useCallback(() => {
     setEditTitle(activeProject.title);
@@ -542,6 +557,7 @@ export function useWorkspaceState({
   };
 
   const handleLoadExample = useCallback((index: number) => {
+    abortActiveTranslations();
     const ex = CHINESE_EXAMPLES[index];
     setCurrentChapterId(null);
     setSourceText(ex.sourceText);
@@ -554,7 +570,7 @@ export function useWorkspaceState({
     };
     onUpdateProject(updated);
     setErrorMessage(null);
-  }, [activeProject, onUpdateProject]);
+  }, [activeProject, onUpdateProject, abortActiveTranslations]);
 
   const handleAnalyzeGlossary = async () => {
     const hasValidKeys = hasActiveAICredentials(apiKeys);
@@ -678,6 +694,19 @@ export function useWorkspaceState({
     }
   };
 
+  useEffect(() => {
+    abortActiveTranslations();
+    return abortActiveTranslations;
+  }, [activeProject.id, currentChapterId, abortActiveTranslations]);
+
+  const isWorkspaceAbortError = (err: unknown): boolean =>
+    Boolean(
+      err &&
+        typeof err === 'object' &&
+        ((err as { name?: string }).name === 'AbortError' ||
+          (err instanceof DOMException && err.name === 'AbortError'))
+    );
+
   const handleTranslateRaw = async () => {
     const hasValidKeys = hasActiveAICredentials(apiKeys);
     if (!hasValidKeys) {
@@ -688,6 +717,12 @@ export function useWorkspaceState({
       setErrorMessage("Chưa nhập tiếng Trung gốc.");
       return;
     }
+
+    rawAbortControllerRef.current?.abort();
+    const controller = new AbortController();
+    rawAbortControllerRef.current = controller;
+    const requestSeq = ++rawRequestSeqRef.current;
+
     setIsTranslating(true);
     setErrorMessage(null);
     setAutoDiscoveredTerms([]);
@@ -700,6 +735,9 @@ export function useWorkspaceState({
         sanitizedTitle
       ).effectiveSourceText;
       const continuity = await resolvePreviousChapterContinuity();
+      if (requestSeq !== rawRequestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
       const data = await translateRawDirect({
         text: effectiveSourceText,
         rawSourceText: effectiveSourceText,
@@ -710,8 +748,12 @@ export function useWorkspaceState({
         apiKeys,
         model: selectedModel,
         enableSegmentTranslation,
+        signal: controller.signal,
         ...(continuity ? { continuity } : {}),
       });
+      if (requestSeq !== rawRequestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
 
       let rawResult = data.rawTranslation || "";
       if (isCleanVietnameseChapterTitle(sanitizedTitle) && !extractChapterTitle(rawResult)) {
@@ -746,10 +788,22 @@ export function useWorkspaceState({
         }
       }
     } catch (err: any) {
+      if (
+        isWorkspaceAbortError(err) ||
+        requestSeq !== rawRequestSeqRef.current ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
       console.error(err);
       setErrorMessage(err.message || "Lỗi khi dịch thô.");
     } finally {
-      setIsTranslating(false);
+      if (requestSeq === rawRequestSeqRef.current) {
+        setIsTranslating(false);
+        if (rawAbortControllerRef.current === controller) {
+          rawAbortControllerRef.current = null;
+        }
+      }
     }
   };
 
@@ -763,6 +817,12 @@ export function useWorkspaceState({
       setErrorMessage("Vui lòng thực hiện dịch thô lần 1 trước khi chuốt văn phong.");
       return;
     }
+
+    polishAbortControllerRef.current?.abort();
+    const controller = new AbortController();
+    polishAbortControllerRef.current = controller;
+    const requestSeq = ++polishRequestSeqRef.current;
+
     setIsPolishing(true);
     setErrorMessage(null);
     setActiveStage('polished');
@@ -778,6 +838,9 @@ export function useWorkspaceState({
         sanitizedTitle
       ).effectiveSourceText;
       const continuity = await resolvePreviousChapterContinuity();
+      if (requestSeq !== polishRequestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
       const handoffIssues =
         currentRound === 1
           ? runDeterministicTranslationChecks({
@@ -803,9 +866,13 @@ export function useWorkspaceState({
         enableSegmentTranslation,
         roundIndex: currentRound,
         totalRounds: 2,
+        signal: controller.signal,
         ...(handoffIssues.length > 0 ? { complianceIssuesToFix: handoffIssues } : {}),
         ...(continuity ? { continuity } : {}),
       });
+      if (requestSeq !== polishRequestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
 
       let polishedResult = data.polishedTranslation || "";
       if (polishedResult) {
@@ -866,10 +933,22 @@ export function useWorkspaceState({
         }
       }
     } catch (err: any) {
+      if (
+        isWorkspaceAbortError(err) ||
+        requestSeq !== polishRequestSeqRef.current ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
       console.error(err);
       setErrorMessage(err.message || "Lỗi kết nối máy chủ biên tập.");
     } finally {
-      setIsPolishing(false);
+      if (requestSeq === polishRequestSeqRef.current) {
+        setIsPolishing(false);
+        if (polishAbortControllerRef.current === controller) {
+          polishAbortControllerRef.current = null;
+        }
+      }
     }
   };
 

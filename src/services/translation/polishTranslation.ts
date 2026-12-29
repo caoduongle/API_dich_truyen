@@ -19,7 +19,6 @@ import {
   getPolishStrategyForRound,
   DiscoveredEntity,
   validateDiscoveredEntity,
-  verifySourceCoverage,
 } from '../../lib/text';
 import { validateAndSnapBackEntities } from '../../lib/sinoNormalize';
 import { ensureChapterNumberMatchesSource } from '../../lib/chapterTitle';
@@ -36,8 +35,14 @@ import { RATE_LIMIT_RECOVERY_CONFIG } from '../../config/constants';
 import {
   normalizeTranslatedPunctuation,
   realignParagraphStructure,
+  splitParagraphsPreservingOrder,
   validateStrictStructureParity,
 } from './structureParity';
+import {
+  assertSourceSplitCoverage,
+  detectCrossBlockDuplicationInMergedText,
+  detectCrossChunkOverwrite,
+} from './chunkMergeIntegrity';
 import {
   encodeAnchoredParagraphs,
   parseAnchoredParagraphs,
@@ -61,6 +66,109 @@ function buildContinuityTail(text: string | undefined, maxChars: number): string
     .slice(-2)
     .join('\n\n');
   return tail.length > maxChars ? tail.slice(-maxChars) : tail;
+}
+
+async function reconcileAndVerifyMergedPolishChunks(options: {
+  chunks: Array<{ sourceText: string; rawText: string }>;
+  polishedChunks: string[];
+  params: DirectPolishTranslationParams;
+  lastSuccessKey: number;
+  anyPartial: boolean;
+  getRemainingDeadlineMs: () => number | undefined;
+}): Promise<{
+  resolvedChunks: string[];
+  lastSuccessKey: number;
+  isPartial: boolean;
+  discoveredEntities: DiscoveredEntity[];
+}> {
+  const { chunks, params, getRemainingDeadlineMs } = options;
+  const resolvedChunks = [...options.polishedChunks];
+  const sourceChunks = chunks.map((c) => c.sourceText);
+  let keyIdx = options.lastSuccessKey;
+  let partialFlag = options.anyPartial;
+  const extraEntities: DiscoveredEntity[] = [];
+
+  let check = detectCrossChunkOverwrite({
+    sourceChunks,
+    outputChunks: resolvedChunks,
+    glossary: params.glossary,
+  });
+
+  if (check.hasOverwrite && !params.signal?.aborted) {
+    const candidates = check.anomalies[0].suspectIndices;
+    let callsUsed = 0;
+    let recovered = false;
+
+    for (const slotIdx of candidates) {
+      if (callsUsed >= 2 || params.signal?.aborted) break;
+      const remMs = getRemainingDeadlineMs();
+      if (typeof remMs === 'number' && remMs <= 150) break;
+
+      callsUsed++;
+      try {
+        const retryRes = await callPolishDirectCore({
+          ...params,
+          sourceText: chunks[slotIdx].sourceText,
+          rawTranslation: chunks[slotIdx].rawText,
+          glossary: [...(params.glossary || [])],
+          startKeyIndex: keyIdx,
+          isRetry: true,
+          continuity: undefined,
+          cumulativeTimeoutMs: remMs,
+        });
+        const candidateChunks = [...resolvedChunks];
+        candidateChunks[slotIdx] = retryRes.polishedTranslation;
+        const nextCheck = detectCrossChunkOverwrite({
+          sourceChunks,
+          outputChunks: candidateChunks,
+          glossary: params.glossary,
+        });
+        if (nextCheck.anomalies.length < check.anomalies.length) {
+          resolvedChunks[slotIdx] = retryRes.polishedTranslation;
+          keyIdx = retryRes.successKeyIndex ?? keyIdx;
+          if (retryRes.discoveredEntities?.length) {
+            extraEntities.push(...retryRes.discoveredEntities);
+          }
+          check = nextCheck;
+        }
+      } catch (retryErr: unknown) {
+        if (isNonSplittableInfrastructureError(retryErr)) {
+          throw retryErr;
+        }
+      }
+
+      if (!check.hasOverwrite) {
+        recovered = true;
+        break;
+      }
+    }
+
+    if (!recovered && check.hasOverwrite) {
+      // Hoàn tác an toàn từng nhánh bị ghi đè về rawText sạch; bảo toàn nguyên vẹn các nhánh anh em
+      for (let guard = 0; guard < chunks.length && check.hasOverwrite; guard++) {
+        const revertIdx = check.anomalies[0].suspectIndices.find(
+          (idx) => resolvedChunks[idx] !== chunks[idx].rawText
+        );
+        if (revertIdx === undefined) {
+          break;
+        }
+        resolvedChunks[revertIdx] = chunks[revertIdx].rawText;
+        partialFlag = true;
+        check = detectCrossChunkOverwrite({
+          sourceChunks,
+          outputChunks: resolvedChunks,
+          glossary: params.glossary,
+        });
+      }
+    }
+  }
+
+  return {
+    resolvedChunks,
+    lastSuccessKey: keyIdx,
+    isPartial: partialFlag,
+    discoveredEntities: extraEntities,
+  };
 }
 
 /**
@@ -223,6 +331,68 @@ export async function callPolishDirectCore(
     });
   }
 
+  // Phát hiện lặp nguyên khối bất thường ngay cả ở nhánh đệ quy (isRetry: true) (Feature 184)
+  const dupAnomalies = detectCrossBlockDuplicationInMergedText(
+    sourceText || rawTranslation,
+    finalPolishedTranslation,
+    glossary
+  );
+  if (dupAnomalies.length > 0) {
+    const rawDupPairs = new Set(
+      detectCrossBlockDuplicationInMergedText(
+        sourceText || rawTranslation,
+        rawTranslation,
+        glossary
+      ).map((a) => `${a.firstParagraphIndex}:${a.secondParagraphIndex}`)
+    );
+    const newDupAnomalies = dupAnomalies.filter(
+      (a) => !rawDupPairs.has(`${a.firstParagraphIndex}:${a.secondParagraphIndex}`)
+    );
+
+    if (newDupAnomalies.length > 0) {
+      const polishedParas = splitParagraphsPreservingOrder(finalPolishedTranslation);
+      const canAttemptSnapBack =
+        polishedParas.length === rawAnchorEncoding.expectedCount &&
+        rawAnchorEncoding.sourceParagraphs.length === polishedParas.length;
+
+      if (canAttemptSnapBack) {
+        const snappedParas = [...polishedParas];
+        let replacedAny = false;
+        for (const anomaly of newDupAnomalies) {
+          const suspectIdx = anomaly.primarySuspectParagraphIndex;
+          const rawCandidate = rawAnchorEncoding.sourceParagraphs[suspectIdx];
+          if (rawCandidate && rawCandidate.trim().length > 0 && rawCandidate !== snappedParas[suspectIdx]) {
+            snappedParas[suspectIdx] = rawCandidate;
+            replacedAny = true;
+          }
+        }
+        if (replacedAny) {
+          const snappedText = snappedParas.join('\n\n');
+          const remainingDups = detectCrossBlockDuplicationInMergedText(
+            sourceText || rawTranslation,
+            snappedText,
+            glossary
+          ).filter((a) => !rawDupPairs.has(`${a.firstParagraphIndex}:${a.secondParagraphIndex}`));
+          if (remainingDups.length === 0) {
+            finalPolishedTranslation = snappedText;
+          } else {
+            throw new Error(
+              `CHUNK_OVERWRITE_DETECTED: Phát hiện ${remainingDups.length} cặp đoạn bị lặp nguyên khối bất thường trong bản chuốt văn.`
+            );
+          }
+        } else {
+          throw new Error(
+            `CHUNK_OVERWRITE_DETECTED: Phát hiện ${newDupAnomalies.length} cặp đoạn bị lặp nguyên khối bất thường trong bản chuốt văn.`
+          );
+        }
+      } else {
+        throw new Error(
+          `CHUNK_OVERWRITE_DETECTED: Phát hiện ${newDupAnomalies.length} cặp đoạn bị lặp nguyên khối bất thường trong bản chuốt văn.`
+        );
+      }
+    }
+  }
+
   const discoveredEntities = isExtractionEnabled && Array.isArray(discoveredEntitiesRaw)
     ? validateAndSnapBackEntities(discoveredEntitiesRaw, sourceText)
         .map((ent) => validateDiscoveredEntity(ent))
@@ -273,6 +443,16 @@ export async function polishWithContentSplitDirect(
     const bilingualChunks = splitBilingualAdaptively(sourceText, rawTranslation, 2);
 
     if (bilingualChunks.length > 1) {
+      assertSourceSplitCoverage(
+        sourceText,
+        bilingualChunks.map((c) => c.sourceText),
+        'polish-pre-split-source'
+      );
+      assertSourceSplitCoverage(
+        rawTranslation,
+        bilingualChunks.map((c) => c.rawText),
+        'polish-pre-split-raw'
+      );
       const polishedChunks: string[] = [];
       let currentKeyIdx = startKeyIndex;
       const discoveredEntitiesAll: DiscoveredEntity[] = [];
@@ -302,11 +482,12 @@ export async function polishWithContentSplitDirect(
         const res = await polishWithContentSplitDirect(
           {
             ...paramsWithWaitTracking,
+            glossary: [...(paramsWithWaitTracking.glossary || [])],
             concurrencyLimit: RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY,
             sourceText: chunk.sourceText,
             rawTranslation: chunk.rawText,
             startKeyIndex: staggeredKey,
-            ...(chunkContinuity ? { continuity: chunkContinuity } : {}),
+            ...(chunkContinuity ? { continuity: chunkContinuity } : { continuity: undefined }),
           },
           0,
           true
@@ -321,7 +502,19 @@ export async function polishWithContentSplitDirect(
         preSplitTelemetry = mergeBranchTelemetry(preSplitTelemetry, res.telemetry);
       }
 
-      const combined = polishedChunks.map((c) => c.trim()).filter(Boolean).join('\n\n').trim();
+      const reconciled = await reconcileAndVerifyMergedPolishChunks({
+        chunks: bilingualChunks,
+        polishedChunks,
+        params: paramsWithWaitTracking,
+        lastSuccessKey: currentKeyIdx,
+        anyPartial,
+        getRemainingDeadlineMs: () =>
+          typeof params.cumulativeTimeoutMs === 'number'
+            ? Math.max(0, params.cumulativeTimeoutMs - getActiveElapsedMs())
+            : undefined,
+      });
+
+      const combined = reconciled.resolvedChunks.map((c) => c.trim()).filter(Boolean).join('\n\n').trim();
       const formatted = ensureChapterNumberMatchesSource(
         sourceText || rawTranslation,
         ensureChapterTitlePreserved(rawTranslation, combined)
@@ -330,9 +523,9 @@ export async function polishWithContentSplitDirect(
 
       return {
         polishedTranslation: formatted,
-        discoveredEntities: discoveredEntitiesAll,
-        successKeyIndex: currentKeyIdx,
-        isPartial: anyPartial,
+        discoveredEntities: [...discoveredEntitiesAll, ...reconciled.discoveredEntities],
+        successKeyIndex: reconciled.lastSuccessKey,
+        isPartial: reconciled.isPartial,
         telemetry: preSplitTelemetry,
       };
     }
@@ -377,7 +570,16 @@ export async function polishWithContentSplitDirect(
 
     const partsCount = 2;
     const chunks = splitBilingualAdaptively(sourceText, rawTranslation, partsCount);
-    verifySourceCoverage(sourceText, chunks.map(c => c.sourceText));
+    assertSourceSplitCoverage(
+      sourceText,
+      chunks.map((c) => c.sourceText),
+      'polish-rescue-split-source'
+    );
+    assertSourceSplitCoverage(
+      rawTranslation,
+      chunks.map((c) => c.rawText),
+      'polish-rescue-split-raw'
+    );
 
     if (chunks.length <= 1) {
       const fallbackTel = recordSplitEvent(createEmptyTelemetry(), {
@@ -456,6 +658,7 @@ export async function polishWithContentSplitDirect(
               {
                 ...paramsWithWaitTracking,
                 signal: splitScope.signal,
+                glossary: [...(paramsWithWaitTracking.glossary || [])],
                 concurrencyLimit: RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY,
                 sourceText: chunk.sourceText,
                 rawTranslation: chunk.rawText,
@@ -502,10 +705,23 @@ export async function polishWithContentSplitDirect(
     }
 
     const hasPartial = results.some((r) => r.isPartial);
-    const combinedPolished = results.map((r) => r.polishedTranslation.trim()).filter(Boolean).join('\n\n').trim();
+    const polishedChunks = results.map((r) => r.polishedTranslation);
     const combinedEntities = results.flatMap((r) => r.discoveredEntities || []);
     const lastSuccessKey = results.findLast((r) => !r.isPartial)?.successKeyIndex ?? results[results.length - 1].successKeyIndex;
 
+    const reconciled = await reconcileAndVerifyMergedPolishChunks({
+      chunks,
+      polishedChunks,
+      params: paramsWithWaitTracking,
+      lastSuccessKey,
+      anyPartial: hasPartial,
+      getRemainingDeadlineMs: () =>
+        typeof params.cumulativeTimeoutMs === 'number'
+          ? Math.max(0, params.cumulativeTimeoutMs - getActiveElapsedMs())
+          : undefined,
+    });
+
+    const combinedPolished = reconciled.resolvedChunks.map((c) => c.trim()).filter(Boolean).join('\n\n').trim();
     const formattedPolished = ensureChapterNumberMatchesSource(
       sourceText || rawTranslation,
       ensureChapterTitlePreserved(rawTranslation, combinedPolished)
@@ -522,9 +738,9 @@ export async function polishWithContentSplitDirect(
 
     return {
       polishedTranslation: formattedPolished,
-      discoveredEntities: combinedEntities,
-      successKeyIndex: lastSuccessKey,
-      isPartial: hasPartial,
+      discoveredEntities: [...combinedEntities, ...reconciled.discoveredEntities],
+      successKeyIndex: reconciled.lastSuccessKey,
+      isPartial: reconciled.isPartial,
       telemetry: accumulatedTelemetry,
     };
   }

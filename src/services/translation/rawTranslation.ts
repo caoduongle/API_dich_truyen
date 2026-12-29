@@ -19,7 +19,6 @@ import {
   estimateTokenCount,
   DiscoveredEntity,
   validateDiscoveredEntity,
-  verifySourceCoverage,
   isChapterTitleLine,
 } from '../../lib/text';
 import { validateAndSnapBackEntities } from '../../lib/sinoNormalize';
@@ -56,11 +55,16 @@ import {
   mergeBranchTelemetry,
   recordSplitEvent,
 } from './telemetry';
+import {
+  assertSourceSplitCoverage,
+  detectCrossBlockDuplicationInMergedText,
+  detectCrossChunkOverwrite,
+} from './chunkMergeIntegrity';
 
 const LEFTOVER_HAN_SEQ_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]{2,}/;
 
 class SurgicalRawRecoveryError extends Error {
-  readonly kind: 'missing_anchor' | 'leftover_han';
+  readonly kind: 'missing_anchor' | 'leftover_han' | 'duplicate_block';
   readonly sourceParagraphs: string[];
   readonly slotsByIndex: Record<number, string>;
   readonly repairIndices: number[];
@@ -70,7 +74,7 @@ class SurgicalRawRecoveryError extends Error {
   constructor(
     message: string,
     payload: {
-      kind: 'missing_anchor' | 'leftover_han';
+      kind: 'missing_anchor' | 'leftover_han' | 'duplicate_block';
       sourceParagraphs: string[];
       slotsByIndex: Record<number, string>;
       repairIndices: number[];
@@ -97,7 +101,11 @@ function sliceRawSourceChunks(
   if (!fullRawSource) return chunks.map(() => undefined);
   const processedParas = splitParagraphsPreservingOrder(fullText);
   const rawParas = splitParagraphsPreservingOrder(fullRawSource);
-  if (processedParas.length === 0 || processedParas.length !== rawParas.length) {
+  if (
+    processedParas.length === 0 ||
+    processedParas.length !== rawParas.length ||
+    chunks.length > processedParas.length
+  ) {
     return chunks.map(() => undefined);
   }
   let cursor = 0;
@@ -107,6 +115,198 @@ function sliceRawSourceChunks(
     cursor += count;
     return count > 0 && sliced.length === count ? sliced.join('\n\n') : undefined;
   });
+}
+
+async function reconcileAndVerifyMergedRawChunks(options: {
+  chunks: string[];
+  rawChunkSlices: Array<string | undefined>;
+  translatedChunks: string[];
+  params: DirectRawTranslationParams;
+  lastSuccessKey: number;
+  anyPartial: boolean;
+  isPreSplitMerge: boolean;
+  retryDepth: number;
+  effectiveMaxDepth: number;
+  getRemainingDeadlineMs: () => number | undefined;
+}): Promise<{
+  resolvedChunks: string[];
+  lastSuccessKey: number;
+  isPartial: boolean;
+  discoveredEntities: DiscoveredEntity[];
+}> {
+  const {
+    chunks,
+    rawChunkSlices,
+    params,
+    isPreSplitMerge,
+    retryDepth,
+    effectiveMaxDepth,
+    getRemainingDeadlineMs,
+  } = options;
+  const resolvedChunks = [...options.translatedChunks];
+  let keyIdx = options.lastSuccessKey;
+  let partialFlag = options.anyPartial;
+  const extraEntities: DiscoveredEntity[] = [];
+
+  // Bước 1: Chạy detectCrossChunkOverwrite TRƯỚC khi cắt overlap ranh giới để không che lấp lỗi ghi đè [C, C]
+  let check = detectCrossChunkOverwrite({
+    sourceChunks: chunks,
+    outputChunks: resolvedChunks,
+    glossary: params.glossary,
+  });
+
+  if (check.hasOverwrite && !params.signal?.aborted) {
+    const anomaly = check.anomalies[0];
+    const candidates = anomaly.suspectIndices;
+    let callsUsed = 0;
+    let recovered = false;
+
+    for (const slotIdx of candidates) {
+      if (callsUsed >= 2 || params.signal?.aborted) break;
+      const remMs = getRemainingDeadlineMs();
+      if (typeof remMs === 'number' && remMs <= 150) break;
+
+      callsUsed++;
+      try {
+        const retryRes = await callRawDirectCore({
+          ...params,
+          text: chunks[slotIdx],
+          rawSourceText: rawChunkSlices[slotIdx],
+          glossary: [...(params.glossary || [])],
+          startKeyIndex: keyIdx,
+          isRetry: true,
+          continuity: undefined,
+          cumulativeTimeoutMs: remMs,
+        });
+        const candidateChunks = [...resolvedChunks];
+        candidateChunks[slotIdx] = retryRes.rawTranslation;
+        const nextCheck = detectCrossChunkOverwrite({
+          sourceChunks: chunks,
+          outputChunks: candidateChunks,
+          glossary: params.glossary,
+        });
+        if (nextCheck.anomalies.length < check.anomalies.length) {
+          resolvedChunks[slotIdx] = retryRes.rawTranslation;
+          keyIdx = retryRes.successKeyIndex;
+          if (retryRes.discoveredEntities?.length) {
+            extraEntities.push(...retryRes.discoveredEntities);
+          }
+          check = nextCheck;
+        }
+      } catch (retryErr: unknown) {
+        if (isNonSplittableInfrastructureError(retryErr)) {
+          throw retryErr;
+        }
+      }
+
+      if (!check.hasOverwrite) {
+        recovered = true;
+        break;
+      }
+    }
+
+    // Nếu vẫn trùng lặp sau tối đa 2 lượt phục hồi cô lập: chia sâu THỰC SỰ RIÊNG slot lỗi 1 lần, không kéo sập nhánh sạch
+    if (!recovered && check.hasOverwrite && !params.signal?.aborted) {
+      const targetSlot = check.anomalies[0].primarySuspectIndex;
+      const remMs = getRemainingDeadlineMs();
+      const subChunks = splitTextAdaptively(chunks[targetSlot], 2);
+      const canSplitSlot =
+        retryDepth < effectiveMaxDepth &&
+        subChunks.length > 1 &&
+        (remMs === undefined || remMs > 200);
+
+      if (canSplitSlot) {
+        try {
+          assertSourceSplitCoverage(chunks[targetSlot], subChunks, 'raw-overwrite-slot-split');
+          const subRawSlices = sliceRawSourceChunks(
+            chunks[targetSlot],
+            rawChunkSlices[targetSlot],
+            subChunks
+          );
+          const subResults = await mapWithConcurrencyLimit(
+            subChunks,
+            RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY,
+            async (subChunk, subIdx) => {
+              const staggeredKey =
+                Array.isArray(params.apiKeys) && params.apiKeys.length > 0
+                  ? (keyIdx + subIdx) % params.apiKeys.length
+                  : keyIdx;
+              return rawWithContentSplitDirect(
+                {
+                  ...params,
+                  text: subChunk,
+                  rawSourceText: subRawSlices[subIdx],
+                  glossary: [...(params.glossary || [])],
+                  startKeyIndex: staggeredKey,
+                  isRetry: true,
+                  continuity: undefined,
+                  cumulativeTimeoutMs: getRemainingDeadlineMs(),
+                  concurrencyLimit: RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY,
+                },
+                retryDepth + 1,
+                true
+              );
+            }
+          );
+          const deeperText = subResults.map((r) => r.rawTranslation).join('\n\n').trim();
+          const candidateChunks = [...resolvedChunks];
+          candidateChunks[targetSlot] = deeperText;
+          const nextCheck = detectCrossChunkOverwrite({
+            sourceChunks: chunks,
+            outputChunks: candidateChunks,
+            glossary: params.glossary,
+          });
+          if (nextCheck.anomalies.length < check.anomalies.length) {
+            resolvedChunks[targetSlot] = deeperText;
+            const lastSubKey =
+              subResults.findLast((r) => !r.isPartial)?.successKeyIndex ??
+              subResults[subResults.length - 1]?.successKeyIndex;
+            if (typeof lastSubKey === 'number') {
+              keyIdx = lastSubKey;
+            }
+            if (subResults.some((r) => r.isPartial)) {
+              partialFlag = true;
+            }
+            for (const subRes of subResults) {
+              if (subRes.discoveredEntities?.length) {
+                extraEntities.push(...subRes.discoveredEntities);
+              }
+            }
+            check = nextCheck;
+          }
+        } catch (deepErr: unknown) {
+          if (isNonSplittableInfrastructureError(deepErr)) {
+            throw deepErr;
+          }
+          partialFlag = true;
+        }
+      }
+
+      if (check.hasOverwrite) {
+        // Giữ nguyên các nhánh anh em sạch; đánh dấu partial để hậu kiểm tất định gắn cảnh báo repetition
+        partialFlag = true;
+      }
+    }
+  }
+
+  // Bước 2: Sau khi đã xác nhận không bị ghi đè, mới cắt đoạn lặp ngữ cảnh nối tiếp ở ranh giới pre-split
+  if (isPreSplitMerge) {
+    for (let i = 1; i < resolvedChunks.length; i++) {
+      if (countParagraphs(resolvedChunks[i]) > countParagraphs(chunks[i])) {
+        const prevTail = buildContinuityTail(resolvedChunks[i - 1], 500);
+        if (prevTail) {
+          resolvedChunks[i] = stripDuplicatedContinuityOverlap(resolvedChunks[i], prevTail);
+        }
+      }
+    }
+  }
+
+  return {
+    resolvedChunks,
+    lastSuccessKey: keyIdx,
+    isPartial: partialFlag,
+    discoveredEntities: extraEntities,
+  };
 }
 
 function buildContinuityTail(text: string | undefined, maxChars: number): string {
@@ -434,6 +634,48 @@ export async function callRawDirectCore(
     }
   }
 
+  // Phát hiện lặp nguyên khối giữa các neo <<Pk>> hoặc các đoạn có nguyên tác khác nhau (Feature 184)
+  const dupAnomalies = detectCrossBlockDuplicationInMergedText(text, finalRawTranslation, glossary);
+  if (dupAnomalies.length > 0) {
+    const dupIndices = Array.from(
+      new Set([
+        ...(anchorParsed.usedAnchors ? anchorParsed.duplicateIndices : []),
+        ...dupAnomalies.map((a) => a.primarySuspectParagraphIndex),
+      ])
+    )
+      .filter((idx) => idx >= 0 && idx < sourceEncoding.expectedCount)
+      .sort((a, b) => a - b);
+
+    const draftParas = splitParagraphsPreservingOrder(finalRawTranslation);
+    if (
+      !isRetry &&
+      sourceEncoding.expectedCount >= 3 &&
+      draftParas.length === sourceEncoding.expectedCount &&
+      dupIndices.length >= 1 &&
+      dupIndices.length <= 4
+    ) {
+      const slotsByIndex: Record<number, string> = {};
+      draftParas.forEach((p, idx) => {
+        slotsByIndex[idx] = p;
+      });
+      throw new SurgicalRawRecoveryError(
+        `CHUNK_OVERWRITE_DETECTED: Phát hiện ${dupAnomalies.length} cặp đoạn bị lặp nguyên khối bất thường.`,
+        {
+          kind: 'duplicate_block',
+          sourceParagraphs: sourceEncoding.sourceParagraphs,
+          slotsByIndex,
+          repairIndices: dupIndices,
+          discoveredEntities: normalizedEntities,
+          successKeyIndex: response.successKeyIndex,
+        }
+      );
+    }
+
+    throw new Error(
+      `CHUNK_OVERWRITE_DETECTED: Phát hiện ${dupAnomalies.length} cặp đoạn bị lặp nguyên khối bất thường trong bản dịch thô.`
+    );
+  }
+
   return {
     rawTranslation: finalRawTranslation,
     discoveredEntities: normalizedEntities,
@@ -474,7 +716,7 @@ export async function rawWithContentSplitDirect(
   if (retryDepth === 0 && !isPreSplit && estimateTokenCount(text) > 2000) {
     const chunks = splitTextAdaptively(text, 2);
     if (chunks.length > 1) {
-      verifySourceCoverage(text, chunks);
+      assertSourceSplitCoverage(text, chunks, 'raw-pre-split');
       const rawChunkSlices = sliceRawSourceChunks(text, params.rawSourceText, chunks);
       const preSplitScope = createLinkedAbortScope(params.signal);
       const preSplitConcurrency =
@@ -515,12 +757,13 @@ export async function rawWithContentSplitDirect(
                 {
                   ...paramsWithWaitTracking,
                   signal: preSplitScope.signal,
+                  glossary: [...(paramsWithWaitTracking.glossary || [])],
                   concurrencyLimit: RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY,
                   text: chunk,
                   rawSourceText: rawChunkSlices[i],
                   startKeyIndex: staggeredKey,
                   cumulativeTimeoutMs: remainingDeadlineMs,
-                  ...(chunkContinuity ? { continuity: chunkContinuity } : {}),
+                  ...(chunkContinuity ? { continuity: chunkContinuity } : { continuity: undefined }),
                 },
                 0,
                 true
@@ -549,6 +792,24 @@ export async function rawWithContentSplitDirect(
       const anyPartial = results.some((r) => r.isPartial);
       const lastSuccessKey = results.findLast((r) => !r.isPartial)?.successKeyIndex ?? results[results.length - 1].successKeyIndex;
 
+      const preSplitMaxDepth = Math.min(4, Math.max(1, params.maxDepth ?? 3));
+
+      const reconciled = await reconcileAndVerifyMergedRawChunks({
+        chunks,
+        rawChunkSlices,
+        translatedChunks,
+        params: paramsWithWaitTracking,
+        lastSuccessKey,
+        anyPartial,
+        isPreSplitMerge: true,
+        retryDepth,
+        effectiveMaxDepth: preSplitMaxDepth,
+        getRemainingDeadlineMs: () =>
+          typeof params.cumulativeTimeoutMs === 'number'
+            ? Math.max(0, params.cumulativeTimeoutMs - getActiveElapsedMs())
+            : undefined,
+      });
+
       let accumulatedTelemetry = createEmptyTelemetry();
       for (const res of results) {
         accumulatedTelemetry = mergeBranchTelemetry(accumulatedTelemetry, res.telemetry);
@@ -558,11 +819,11 @@ export async function rawWithContentSplitDirect(
       return {
         rawTranslation: ensureChapterNumberMatchesSource(
           params.rawSourceText || text,
-          separateChapterTitleAndBody(translatedChunks.join('\n\n').trim())
+          separateChapterTitleAndBody(reconciled.resolvedChunks.join('\n\n').trim())
         ),
-        discoveredEntities: discoveredEntitiesAll,
-        successKeyIndex: lastSuccessKey,
-        isPartial: anyPartial,
+        discoveredEntities: [...discoveredEntitiesAll, ...reconciled.discoveredEntities],
+        successKeyIndex: reconciled.lastSuccessKey,
+        isPartial: reconciled.isPartial,
         telemetry: accumulatedTelemetry,
       };
     }
@@ -616,7 +877,8 @@ export async function rawWithContentSplitDirect(
             const subRes = await callRawDirectCore({
               ...paramsWithWaitTracking,
               text: targetSrcPara,
-              ...(matchingRawPara ? { rawSourceText: matchingRawPara } : {}),
+              rawSourceText: matchingRawPara,
+              glossary: [...(paramsWithWaitTracking.glossary || [])],
               startKeyIndex: lastKey,
               isRetry: true,
               useParagraphAnchors: false,
@@ -680,7 +942,7 @@ export async function rawWithContentSplitDirect(
     if (retryDepth < effectiveMaxDepth) {
       const partsCount = 2;
       const chunks = splitTextAdaptively(text, partsCount);
-      verifySourceCoverage(text, chunks);
+      assertSourceSplitCoverage(text, chunks, 'raw-rescue-split');
 
       if (chunks.length > 1) {
         const rawChunkSlices = sliceRawSourceChunks(text, params.rawSourceText, chunks);
@@ -744,6 +1006,7 @@ export async function rawWithContentSplitDirect(
                   {
                     ...paramsWithWaitTracking,
                     signal: splitScope.signal,
+                    glossary: [...(paramsWithWaitTracking.glossary || [])],
                     concurrencyLimit: RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY,
                     text: chunk,
                     rawSourceText: rawChunkSlices[i],
@@ -780,6 +1043,22 @@ export async function rawWithContentSplitDirect(
         const anyPartial = results.some((r) => r.isPartial);
         const lastSuccessKey = results.findLast((r) => !r.isPartial)?.successKeyIndex ?? results[results.length - 1].successKeyIndex;
 
+        const reconciled = await reconcileAndVerifyMergedRawChunks({
+          chunks,
+          rawChunkSlices,
+          translatedChunks,
+          params: paramsWithWaitTracking,
+          lastSuccessKey,
+          anyPartial,
+          isPreSplitMerge: false,
+          retryDepth,
+          effectiveMaxDepth,
+          getRemainingDeadlineMs: () =>
+            typeof params.cumulativeTimeoutMs === 'number'
+              ? Math.max(0, params.cumulativeTimeoutMs - getActiveElapsedMs())
+              : undefined,
+        });
+
         let accumulatedTelemetry = createEmptyTelemetry();
         accumulatedTelemetry = recordSplitEvent(accumulatedTelemetry, {
           failedKey: `depth-${retryDepth}`,
@@ -792,11 +1071,11 @@ export async function rawWithContentSplitDirect(
         return {
           rawTranslation: ensureChapterNumberMatchesSource(
             params.rawSourceText || text,
-            separateChapterTitleAndBody(translatedChunks.join('\n\n').trim())
+            separateChapterTitleAndBody(reconciled.resolvedChunks.join('\n\n').trim())
           ),
-          discoveredEntities: discoveredEntitiesAll,
-          successKeyIndex: lastSuccessKey,
-          isPartial: anyPartial,
+          discoveredEntities: [...discoveredEntitiesAll, ...reconciled.discoveredEntities],
+          successKeyIndex: reconciled.lastSuccessKey,
+          isPartial: reconciled.isPartial,
           telemetry: accumulatedTelemetry,
         };
       }

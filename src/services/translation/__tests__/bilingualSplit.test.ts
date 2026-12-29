@@ -194,6 +194,33 @@ describe('splitBilingualAdaptively', () => {
       expect(chunks[1].sourceText).toBe(p2);
       expect(chunks[2].sourceText).toBe(`${p3}\n\n${p4}\n\n${p5}`);
     });
+
+    it('Feature 184: never produces empty rawText chunks in maxTokensPerChunk mode when rawParas < sourceParas', () => {
+      const sourceParas = Array.from(
+        { length: 8 },
+        (_, i) => `第${i + 1}段：这是一段用于测试不平衡段落切分的较长中文内容，确保不会产生空白分片。`
+      );
+      const rawParas = [
+        'Đoạn 1: Nội dung tiếng Việt đã gộp nhiều câu từ bản gốc lại thành đoạn văn dài đầu tiên.',
+        'Đoạn 2: Nội dung tiếng Việt tiếp theo khép lại toàn bộ đoạn nguồn còn lại một cách đầy đủ.',
+      ];
+
+      const chunks = splitBilingualAdaptively({
+        sourceText: sourceParas.join('\n\n'),
+        rawText: rawParas.join('\n\n'),
+        maxTokensPerChunk: 40,
+      });
+
+      expect(chunks.length).toBeGreaterThanOrEqual(1);
+      for (const chunk of chunks) {
+        expect(chunk.sourceText.trim().length).toBeGreaterThan(0);
+        expect(chunk.rawText.trim().length).toBeGreaterThan(0);
+        expect(chunk.sourceParagraphRange.end).toBeGreaterThan(chunk.sourceParagraphRange.start);
+        expect(chunk.rawParagraphRange.end).toBeGreaterThan(chunk.rawParagraphRange.start);
+      }
+      expect(chunks[chunks.length - 1].sourceParagraphRange.end).toBe(sourceParas.length);
+      expect(chunks[chunks.length - 1].rawParagraphRange.end).toBe(rawParas.length);
+    });
   });
 
   describe('bilingualSplitter implementation and contract', () => {
