@@ -163,4 +163,71 @@ describe('paragraphAnchor (Feature 171 - US1)', () => {
       'Ánh đèn trên trần khẽ lay động.',
     ]);
   });
+
+  it('parses Markdown-decorated line-start markers and forward-monotonic inline markers cleanly with zero leaked tags (Feature 187)', () => {
+    const output = [
+      '*<<P1>> Chương 1: Đừng thiêu tôi!*',
+      '**<<P2>>** Tôi đáng lẽ vẫn còn hô hấp chứ, tôi đáng lẽ vẫn còn nhịp tim chứ! *<<P3>> Chu Trạch điên cuồng gầm thét trong tận đáy lòng.',
+      '- <<P4>> Cuối cùng hắn cũng tỉnh lại.',
+    ].join('\n\n');
+
+    const parsed = parseAnchoredParagraphs(output, 4);
+    expect(parsed.usedAnchors).toBe(true);
+    expect(parsed.missingIndices).toEqual([]);
+    expect(parsed.paragraphs).toHaveLength(4);
+    expect(parsed.paragraphs[1]).toBe(
+      'Tôi đáng lẽ vẫn còn hô hấp chứ, tôi đáng lẽ vẫn còn nhịp tim chứ!'
+    );
+    expect(parsed.paragraphs[2]).toBe('Chu Trạch điên cuồng gầm thét trong tận đáy lòng.');
+    expect(parsed.paragraphs[3]).toBe('Cuối cùng hắn cũng tỉnh lại.');
+
+    const cleaned = stripParagraphAnchors(
+      'Tôi đáng lẽ vẫn còn nhịp tim chứ! *<<P89>> Chu Trạch gầm thét. **<<P90>>** Hắn chạy đi.'
+    );
+    expect(cleaned).not.toContain('<<P');
+    expect(cleaned).not.toContain('*');
+
+    const commaDramatic = parseAnchoredParagraphs('<<P1>> Không, *<<P2>> Không, <<P3>> Không!', 3);
+    expect(commaDramatic.usedAnchors).toBe(true);
+    expect(commaDramatic.missingIndices).toEqual([]);
+    expect(commaDramatic.paragraphs).toEqual(['Không,', 'Không,', 'Không!']);
+  });
+
+  it('scales Phase 2 deterministic zero-API-call missing-anchor snap-back for longer chapters (Feature 187)', async () => {
+    const total = 50;
+    const srcParas = Array.from({ length: total }, (_, i) => `第${i + 1}段内容很短。`);
+    const rawParas = Array.from({ length: total }, (_, i) => `Đoạn số ${i + 1} bản thô sạch.`);
+    const missingOneBased = new Set([10, 20, 30, 40, 45]); // 5 missing (<= Math.min(12, Math.floor(50 * 0.12)) = 6)
+
+    let calls = 0;
+    vi.spyOn(directGeminiClient, 'callGeminiDirect').mockImplementation(async () => {
+      calls++;
+      return {
+        text: JSON.stringify({
+          polishedTranslation: rawParas
+            .map((p, idx) => (missingOneBased.has(idx + 1) ? null : `<<P${idx + 1}>> ${p}`))
+            .filter(Boolean)
+            .join('\n\n'),
+        }),
+        successKeyIndex: 0,
+      };
+    });
+
+    const res = await polishTranslationDirect({
+      sourceText: srcParas.join('\n\n'),
+      rawTranslation: rawParas.join('\n\n'),
+      genre: 'Linh Dị',
+      tone: 'Kịch tính',
+      glossary: [],
+      apiKeys: ['KEY_1'],
+      roundIndex: 1,
+      totalRounds: 1,
+    });
+
+    expect(calls).toBe(1);
+    expect(res.isPartial).toBe(false);
+    expect(res.polishedTranslation.split('\n\n')).toHaveLength(total);
+    expect(res.polishedTranslation).toContain('Đoạn số 10 bản thô sạch.');
+    expect(res.polishedTranslation).not.toContain('<<P');
+  });
 });

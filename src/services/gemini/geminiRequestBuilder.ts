@@ -66,6 +66,11 @@ export function resolveMaxOutputTokens(model?: string, override?: number): numbe
   if (modelDef?.capabilities?.thinking === true) {
     return REQUEST_EFFICIENCY_CONFIG.THINKING_MODEL_MAX_OUTPUT_TOKENS;
   }
+  // Cấp giới hạn đầu ra rộng hơn cho model Gemini 2.5+ / 3.x+ chưa đăng ký trong AVAILABLE_MODELS
+  // (tránh cắt cụt JSON sớm trên model thế hệ mới như gemini-3.5-flash-lite).
+  if (!modelDef && /^gemini-(?:2\.5|[3-9](?:\.\d+)?)-/i.test(normalized)) {
+    return REQUEST_EFFICIENCY_CONFIG.THINKING_MODEL_MAX_OUTPUT_TOKENS;
+  }
   return REQUEST_EFFICIENCY_CONFIG.DEFAULT_MAX_OUTPUT_TOKENS;
 }
 

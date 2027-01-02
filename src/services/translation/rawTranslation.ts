@@ -16,7 +16,7 @@ import {
   countChineseCharacters,
   countParagraphs,
   splitTextAdaptively,
-  estimateTokenCount,
+  splitTextByParagraphBalance,
   DiscoveredEntity,
   validateDiscoveredEntity,
   isChapterTitleLine,
@@ -40,7 +40,7 @@ import {
 } from './translationValidation';
 import { RATE_LIMIT_RECOVERY_CONFIG, REQUEST_EFFICIENCY_CONFIG } from '../../config/constants';
 import {
-  getSafePreSplitTokenThreshold,
+  computePreSplitPartCount,
   isChapterBudgetExhaustedError,
 } from './requestBudget';
 import {
@@ -540,9 +540,10 @@ export async function callRawDirectCore(
   // Giải mã & gỡ sạch nhãn neo <<Pk>> trước khi tách tiêu đề chương và chuẩn hóa dấu câu
   const anchorParsed = parseAnchoredParagraphs(finalRawTranslation, sourceEncoding.expectedCount);
   if (anchorParsed.usedAnchors) {
+    const maxMissingSurgical = Math.min(8, Math.max(3, Math.floor(sourceEncoding.expectedCount * 0.08)));
     if (
       anchorParsed.missingIndices.length >= 1 &&
-      anchorParsed.missingIndices.length <= 3 &&
+      anchorParsed.missingIndices.length <= maxMissingSurgical &&
       !params.surgicalAttempted &&
       shouldUseAnchors
     ) {
@@ -610,9 +611,10 @@ export async function callRawDirectCore(
             defectiveIndices.push(idx);
           }
         }
+        const maxLeftoverSurgical = Math.min(8, Math.max(4, Math.floor(sourceEncoding.expectedCount * 0.12)));
         if (
           defectiveIndices.length >= 1 &&
-          defectiveIndices.length <= 4 &&
+          defectiveIndices.length <= maxLeftoverSurgical &&
           defectiveIndices.length / draftParas.length <= 0.4 &&
           (draftParas.length >= 6 || anchorParsed.usedAnchors)
         ) {
@@ -651,7 +653,7 @@ export async function callRawDirectCore(
           (tgtParas.length > 0 && isChapterTitleLine(tgtParas[0]));
         const maxAllowedDelta =
           srcCount >= 15
-            ? Math.min(3, Math.floor(srcCount * 0.08))
+            ? Math.min(8, Math.floor(srcCount * 0.08))
             : srcCount >= 12
               ? 2
               : srcCount >= 8
@@ -715,7 +717,7 @@ export async function callRawDirectCore(
   }
 
   return {
-    rawTranslation: finalRawTranslation,
+    rawTranslation: stripParagraphAnchors(finalRawTranslation),
     discoveredEntities: normalizedEntities,
     successKeyIndex: response.successKeyIndex,
   };
@@ -752,10 +754,21 @@ export async function rawWithContentSplitDirect(
   };
   const getActiveElapsedMs = () => Math.max(0, Date.now() - callStartTime - accumulatedWaitMs);
 
-  const preSplitThreshold = getSafePreSplitTokenThreshold(params.model, 'raw').source;
-  const canPreSplitByBudget = !params.requestBudget || params.requestBudget.canSpend(2);
-  if (retryDepth === 0 && !isPreSplit && canPreSplitByBudget && estimateTokenCount(text) > preSplitThreshold) {
-    const chunks = splitTextAdaptively(text, 2);
+  const preSplitPlan =
+    retryDepth === 0 && !isPreSplit
+      ? computePreSplitPartCount({
+          sourceText: text,
+          model: params.model,
+          stage: 'raw',
+          maxBudgetAllowed: params.requestBudget
+            ? params.requestBudget.getSnapshot().remainingRequests
+            : undefined,
+        })
+      : { parts: 1, drivenByParagraphs: false };
+  if (retryDepth === 0 && !isPreSplit && preSplitPlan.parts > 1) {
+    const chunks = preSplitPlan.drivenByParagraphs
+      ? splitTextByParagraphBalance(text, preSplitPlan.parts)
+      : splitTextAdaptively(text, preSplitPlan.parts);
     if (chunks.length > 1) {
       assertSourceSplitCoverage(text, chunks, 'raw-pre-split');
       const rawChunkSlices = sliceRawSourceChunks(text, params.rawSourceText, chunks);
@@ -862,7 +875,7 @@ export async function rawWithContentSplitDirect(
       return {
         rawTranslation: ensureChapterNumberMatchesSource(
           params.rawSourceText || text,
-          separateChapterTitleAndBody(reconciled.resolvedChunks.join('\n\n').trim())
+          stripParagraphAnchors(separateChapterTitleAndBody(reconciled.resolvedChunks.join('\n\n').trim()))
         ),
         discoveredEntities: [...discoveredEntitiesAll, ...reconciled.discoveredEntities],
         successKeyIndex: reconciled.lastSuccessKey,
@@ -1282,7 +1295,7 @@ export async function rawWithContentSplitDirect(
         return {
           rawTranslation: ensureChapterNumberMatchesSource(
             params.rawSourceText || text,
-            separateChapterTitleAndBody(reconciled.resolvedChunks.join('\n\n').trim())
+            stripParagraphAnchors(separateChapterTitleAndBody(reconciled.resolvedChunks.join('\n\n').trim()))
           ),
           discoveredEntities: [...discoveredEntitiesAll, ...reconciled.discoveredEntities],
           successKeyIndex: reconciled.lastSuccessKey,

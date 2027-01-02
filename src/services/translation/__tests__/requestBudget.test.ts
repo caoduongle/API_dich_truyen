@@ -2,7 +2,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as directGeminiClient from '../../directGeminiClient';
 import { GeminiRequestError } from '../../gemini/types';
-import { createChapterRequestBudget } from '../requestBudget';
+import {
+  computePreSplitPartCount,
+  createChapterRequestBudget,
+} from '../requestBudget';
+import { splitTextByParagraphBalance } from '../../../lib/text';
 import { translateRawDirect } from '../rawTranslation';
 import { polishTranslationDirect } from '../polishTranslation';
 import { classifyChapterDefect, buildChapterReviewEntry } from '../defectClassifier';
@@ -294,5 +298,130 @@ describe('Feature 185 (US2): per-chapter request budget, deduplication & safe de
     const snap = budget.getSnapshot();
     expect(snap.recoveryByCause.output_truncated).toBeGreaterThanOrEqual(2);
     expect(snap.recoveryByCause.empty_unknown ?? 0).toBe(0);
+  });
+
+  it('Feature 187: computes multi-part pre-split by paragraph density and balances short-line chapters evenly', () => {
+    const mkLines = (n: number) => Array.from({ length: n }, (_, i) => `第${i + 1}句。`).join('\n\n');
+
+    expect(
+      computePreSplitPartCount({ sourceText: mkLines(40), model: 'gemini-3.5-flash-lite', stage: 'raw' }).parts
+    ).toBe(1);
+
+    const plan139 = computePreSplitPartCount({
+      sourceText: mkLines(139),
+      model: 'gemini-3.5-flash-lite',
+      stage: 'raw',
+    });
+    expect(plan139.parts).toBe(3);
+    expect(plan139.drivenByParagraphs).toBe(true);
+
+    const plan246 = computePreSplitPartCount({
+      sourceText: mkLines(246),
+      model: 'gemini-3.5-flash-lite',
+      stage: 'raw',
+    });
+    expect(plan246.parts).toBe(4);
+    expect(plan246.drivenByParagraphs).toBe(true);
+
+    // Oversized 600-line TOC capped at MAX_PRESPLIT_PARTS = 6
+    expect(
+      computePreSplitPartCount({ sourceText: mkLines(600), model: 'gemini-3.5-flash-lite', stage: 'raw' }).parts
+    ).toBe(6);
+
+    // Tight remaining budget < 2 returns 1 (never attempt 2-way split with 1 request left)
+    expect(
+      computePreSplitPartCount({
+        sourceText: mkLines(246),
+        model: 'gemini-3.5-flash-lite',
+        stage: 'raw',
+        maxBudgetAllowed: 1,
+      }).parts
+    ).toBe(1);
+
+    // Skewed chapter (long first half, 120 micro-lines second half) balances paragraph counts <= 65 each
+    const skewed = [
+      ...Array.from({ length: 20 }, () => '这是一段非常非常长的背景描写文字，用于模拟前半章长段落与后半章超短句混合的典型网文结构。'.repeat(3)),
+      ...Array.from({ length: 120 }, () => '不，'),
+    ].join('\n\n');
+    const chunks = splitTextByParagraphBalance(skewed, 3);
+    expect(chunks).toHaveLength(3);
+    for (const chunk of chunks) {
+      expect(chunk.split('\n\n').length).toBeLessThanOrEqual(65);
+    }
+  });
+
+  it('Feature 187: keeps persistent malformed JSON (PARSE_FAILED) strictly bounded within requestBudget and never throws', async () => {
+    const budget = createChapterRequestBudget(3);
+    let calls = 0;
+
+    vi.spyOn(directGeminiClient, 'callGeminiDirect').mockImplementation(async (opts) => {
+      if (opts.canAttemptProviderCall && !opts.canAttemptProviderCall()) {
+        throw new GeminiRequestError('CHAPTER_BUDGET_EXHAUSTED', {
+          code: 'CHAPTER_BUDGET_EXHAUSTED',
+          category: 'BUDGET_EXHAUSTED',
+          isRetryable: false,
+        });
+      }
+      calls++;
+      opts.onProviderAttempt?.({ keyIndex: 0, model: 'gemini-3.5-flash-lite', attemptNumber: 1 });
+      return {
+        text: '{"rawTranslation": "Nội dung bị cắt cụt giữa chừng không đóng ngoặc',
+        successKeyIndex: 0,
+      };
+    });
+
+    const res = await translateRawDirect({
+      text: '第一段内容。\n\n第二段内容。\n\n第三段内容。\n\n第四段内容。',
+      genre: 'Linh Dị',
+      tone: 'Kịch tính',
+      glossary: [],
+      apiKeys: ['k1', 'k2'],
+      model: 'gemini-3.5-flash-lite',
+      requestBudget: budget,
+    });
+
+    expect(calls).toBe(3);
+    expect(budget.getSnapshot().usedRequests).toBe(3);
+    expect(res.isPartial).toBe(true);
+    expect(res.budgetExhausted).toBe(true);
+    expect(res.rawTranslation).not.toContain('<<P');
+  });
+
+  it('Feature 187: pre-splits dense Phase 2 polish chapters into multiple balanced chunks', async () => {
+    const total = 140;
+    const src = Array.from({ length: total }, (_, i) => `第${i + 1}句。`).join('\n\n');
+    const raw = Array.from({ length: total }, (_, i) => `Câu ${i + 1}.`).join('\n\n');
+    let calls = 0;
+
+    vi.spyOn(directGeminiClient, 'callGeminiDirect').mockImplementation(async (opts) => {
+      calls++;
+      const rawStartIdx = opts.prompt.indexOf('[BẢN DỊCH THÔ');
+      const rawEndIdx = opts.prompt.indexOf('[BẢN GỐC TIẾNG TRUNG ĐỐI CHIẾU]');
+      const rawSection =
+        rawStartIdx >= 0
+          ? opts.prompt.slice(rawStartIdx, rawEndIdx > rawStartIdx ? rawEndIdx : undefined)
+          : opts.prompt;
+      const matches = Array.from(rawSection.matchAll(/^<<P(\d+)>>\s*([^\n]+)/gm));
+      const lines = matches.map((m) => `<<P${m[1]}>> ${m[2]}`);
+      return {
+        text: JSON.stringify({
+          polishedTranslation: lines.length > 0 ? lines.join('\n\n') : raw,
+        }),
+        successKeyIndex: 0,
+      };
+    });
+
+    const res = await polishTranslationDirect({
+      sourceText: src,
+      rawTranslation: raw,
+      genre: 'Linh Dị',
+      tone: 'Kịch tính',
+      glossary: [],
+      apiKeys: ['k1', 'k2'],
+      model: 'gemini-3.5-flash-lite',
+    });
+
+    expect(calls).toBe(3);
+    expect(res.polishedTranslation).not.toContain('<<P');
   });
 });

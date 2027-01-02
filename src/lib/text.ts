@@ -912,6 +912,51 @@ export function splitTextAdaptively(text: string, partsCount: number = 2): strin
   return splitLongParagraph(trimmed, partsCount);
 }
 
+/**
+ * Chia đều văn bản theo số lượng đoạn không rỗng (cân bằng mật độ thẻ neo <<Pk>> giữa các phần).
+ */
+export function splitTextByParagraphBalance(text: string, partsCount: number = 2): string[] {
+  if (!text) return [];
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+
+  const paragraphs = trimmed
+    .replace(/\r\n/g, '\n')
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (partsCount <= 1 || paragraphs.length <= 1) {
+    return [trimmed];
+  }
+
+  const parts = Math.max(1, Math.min(Math.floor(partsCount), paragraphs.length));
+  if (parts <= 1) {
+    return [paragraphs.join('\n\n')];
+  }
+
+  const chunks: string[] = [];
+  let prevEnd = 0;
+  for (let i = 0; i < parts; i++) {
+    const remainingAfter = parts - 1 - i;
+    const start = prevEnd;
+    const end =
+      i === parts - 1
+        ? paragraphs.length
+        : Math.min(
+            paragraphs.length - remainingAfter,
+            Math.max(start + 1, Math.round(((i + 1) * paragraphs.length) / parts))
+          );
+    prevEnd = end;
+    const chunkText = paragraphs.slice(start, end).join('\n\n').trim();
+    if (chunkText) {
+      chunks.push(chunkText);
+    }
+  }
+
+  return chunks;
+}
+
 function partitionItems(items: string[], targetParts: number, delimiter: string): string[] {
   const itemTokens = items.map(item => estimateTokenCount(item));
   const totalTokens = itemTokens.reduce((acc, count) => acc + count, 0);

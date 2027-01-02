@@ -96,5 +96,24 @@ describe('geminiRequestBuilder', () => {
           .generationConfig.maxOutputTokens
       ).toBe(2048);
     });
+
+    it('Feature 187: grants 16384 output tokens to unregistered Gemini 2.5+/3.x+ models without altering registered limits', () => {
+      expect(
+        buildPayload({ prompt: 'A', model: 'gemini-3.5-flash-lite' }).generationConfig
+          .maxOutputTokens
+      ).toBe(16384);
+      expect(
+        buildPayload({ prompt: 'A', model: 'models/gemini-3.5-flash-lite' }).generationConfig
+          .maxOutputTokens
+      ).toBe(16384);
+      expect(
+        buildPayload({ prompt: 'A', model: 'gemini-3.1-flash-lite' }).generationConfig
+          .maxOutputTokens
+      ).toBe(8192);
+      expect(
+        buildPayload({ prompt: 'A', model: 'gemma-4-31b-it' }).generationConfig
+          .maxOutputTokens
+      ).toBe(4096);
+    });
   });
 });

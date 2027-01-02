@@ -421,11 +421,49 @@ export function checkChapterTitleIntegrity(params: {
 
   const sourceTitle = extractChapterTitle(sourceText || '');
   const cleanMeta = chapterTitle ? stripTitleDecorators(chapterTitle) : '';
-  const expectsTitle =
+  const expectsFormalTitle =
     Boolean(sourceTitle) ||
-    (Boolean(cleanMeta) && !isPlaceholderChapterTitle(cleanMeta) && countHanCharacters(cleanMeta) > 0);
+    (Boolean(cleanMeta) &&
+      !isPlaceholderChapterTitle(cleanMeta) &&
+      countHanCharacters(cleanMeta) > 0 &&
+      isChapterTitleLine(cleanMeta));
 
-  if (!transTitle && expectsTitle) {
+  if (!expectsFormalTitle) {
+    // Chương lời tác giả / ngoại lệ không đánh số (vd: 求打赏！, 请假, 上架感言):
+    // Không ép tiền tố "Chương <số>", chỉ kiểm tra dòng mở đầu tồn tại và sạch chữ Hán.
+    const expectsUnnumberedTitle =
+      Boolean(cleanMeta) && !isPlaceholderChapterTitle(cleanMeta) && countHanCharacters(cleanMeta) > 0;
+    if (expectsUnnumberedTitle) {
+      const firstTransPara = splitNonEmptyParagraphs(normalizedTrans)[0] || '';
+      if (!firstTransPara) {
+        return [
+          {
+            type: 'omission',
+            severity: 'critical',
+            targetText: '',
+            description: `${TITLE_DEFECT_PREFIX} Thiếu dòng mở đầu tiếng Việt ở đầu bản dịch.`,
+            paragraphIndex: 0,
+            source: 'deterministic',
+          },
+        ];
+      }
+      if (countHanCharacters(firstTransPara) > 0) {
+        return [
+          {
+            type: 'raw_leak',
+            severity: 'critical',
+            targetText: firstTransPara,
+            description: `${TITLE_DEFECT_PREFIX} Tiêu đề mở đầu còn sót ký tự chữ Hán cần dịch sang tiếng Việt ("${firstTransPara.slice(0, 60)}").`,
+            paragraphIndex: 0,
+            source: 'deterministic',
+          },
+        ];
+      }
+    }
+    return [];
+  }
+
+  if (!transTitle && expectsFormalTitle) {
     const firstTransPara = splitNonEmptyParagraphs(normalizedTrans)[0] || '';
     return [
       {
@@ -1386,6 +1424,8 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
     msg.includes('MAX_TOKENS') ||
     msg.includes('PARAGRAPH_STRUCTURE_DIVERGENCE') ||
     msg.includes('CHUNK_OVERWRITE_DETECTED') ||
+    msg.includes('Không thể phân tích dữ liệu JSON trả về từ AI') ||
+    msg.includes('JSON_PARSE_FAILED') ||
     msg.includes('phản hồi rỗng') ||
     msg.includes('kết quả trả về trống') ||
     msg.includes('EMPTY_RESPONSE');
@@ -1403,6 +1443,11 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
       failureCause = 'paragraph_mismatch';
     } else if (msg.includes('CHUNK_OVERWRITE_DETECTED')) {
       failureCause = 'chunk_overwrite';
+    } else if (
+      msg.includes('Không thể phân tích dữ liệu JSON trả về từ AI') ||
+      msg.includes('JSON_PARSE_FAILED')
+    ) {
+      failureCause = 'malformed_format';
     }
     return {
       type: 'RETRYABLE',

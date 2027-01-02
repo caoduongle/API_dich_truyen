@@ -5,6 +5,7 @@
  */
 
 import { REQUEST_EFFICIENCY_CONFIG } from '../../config/constants';
+import { countParagraphs, estimateTokenCount } from '../../lib/text';
 import { GeminiRequestError, type ProviderAttemptInfo } from '../gemini/types';
 import type {
   ChapterBudgetStage,
@@ -63,16 +64,33 @@ export function isChapterBudgetExhaustedError(err: unknown): boolean {
   );
 }
 
+export interface PreSplitThresholdResult {
+  source: number;
+  raw?: number;
+  maxParagraphs: number;
+}
+
+export interface PreSplitPartCountInput {
+  sourceText: string;
+  rawText?: string;
+  model?: string;
+  stage: 'raw' | 'polish';
+  maxBudgetAllowed?: number;
+}
+
 export function getSafePreSplitTokenThreshold(
   model: string | undefined,
   stage: 'raw' | 'polish'
-): { source: number; raw?: number } {
+): PreSplitThresholdResult {
   const isFlashLite = typeof model === 'string' && model.toLowerCase().includes('flash-lite');
   if (stage === 'raw') {
     return {
       source: isFlashLite
         ? REQUEST_EFFICIENCY_CONFIG.FLASH_LITE_RAW_PRESPLIT_TOKENS
         : REQUEST_EFFICIENCY_CONFIG.DEFAULT_RAW_PRESPLIT_TOKENS,
+      maxParagraphs: isFlashLite
+        ? REQUEST_EFFICIENCY_CONFIG.FLASH_LITE_RAW_PRESPLIT_PARAGRAPHS
+        : REQUEST_EFFICIENCY_CONFIG.DEFAULT_RAW_PRESPLIT_PARAGRAPHS,
     };
   }
   return {
@@ -82,7 +100,53 @@ export function getSafePreSplitTokenThreshold(
     raw: isFlashLite
       ? REQUEST_EFFICIENCY_CONFIG.FLASH_LITE_POLISH_RAW_PRESPLIT_TOKENS
       : REQUEST_EFFICIENCY_CONFIG.DEFAULT_POLISH_RAW_PRESPLIT_TOKENS,
+    maxParagraphs: isFlashLite
+      ? REQUEST_EFFICIENCY_CONFIG.FLASH_LITE_POLISH_PRESPLIT_PARAGRAPHS
+      : REQUEST_EFFICIENCY_CONFIG.DEFAULT_POLISH_PRESPLIT_PARAGRAPHS,
   };
+}
+
+/**
+ * Tính số phân đoạn tiền chia tối ưu theo cả mật độ số đoạn lẫn độ dài token,
+ * giữ chặt trong [1, MAX_PRESPLIT_PARTS] và không vượt ngân sách còn lại.
+ */
+export function computePreSplitPartCount(
+  input: PreSplitPartCountInput
+): { parts: number; drivenByParagraphs: boolean } {
+  const { sourceText, rawText, model, stage, maxBudgetAllowed } = input;
+  const thresholds = getSafePreSplitTokenThreshold(model, stage);
+
+  const estSrc = estimateTokenCount(sourceText || '');
+  const sourceTokenParts = estSrc > thresholds.source ? Math.ceil(estSrc / thresholds.source) : 1;
+  const rawTokenParts =
+    stage === 'polish' && rawText && thresholds.raw && estimateTokenCount(rawText) > thresholds.raw
+      ? Math.ceil(estimateTokenCount(rawText) / thresholds.raw)
+      : 1;
+  const tokenParts = Math.max(sourceTokenParts, rawTokenParts);
+
+  const paraCount =
+    stage === 'polish' && rawText
+      ? Math.max(countParagraphs(sourceText || ''), countParagraphs(rawText))
+      : countParagraphs(sourceText || '');
+  const paraParts =
+    paraCount > thresholds.maxParagraphs ? Math.ceil(paraCount / thresholds.maxParagraphs) : 1;
+
+  const desired = Math.max(1, tokenParts, paraParts);
+  if (desired <= 1) {
+    return { parts: 1, drivenByParagraphs: false };
+  }
+  if (typeof maxBudgetAllowed === 'number' && maxBudgetAllowed < 2) {
+    return { parts: 1, drivenByParagraphs: false };
+  }
+
+  const cap =
+    typeof maxBudgetAllowed === 'number'
+      ? Math.min(REQUEST_EFFICIENCY_CONFIG.MAX_PRESPLIT_PARTS, Math.floor(maxBudgetAllowed))
+      : REQUEST_EFFICIENCY_CONFIG.MAX_PRESPLIT_PARTS;
+  // Khi tách theo token trên văn bản nhiều đoạn (>= 2 đoạn), không xé giữa đoạn ngay ở bước tiền phân đoạn.
+  const safeCap = paraCount >= 2 ? Math.min(cap, paraCount) : cap;
+  const parts = Math.max(1, Math.min(desired, safeCap));
+  return { parts, drivenByParagraphs: paraParts > tokenParts };
 }
 
 export class ChapterRequestBudget implements IChapterRequestBudget {

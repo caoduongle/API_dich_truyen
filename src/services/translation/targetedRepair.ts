@@ -47,6 +47,7 @@ import {
 } from './paragraphAlignment';
 import { DirectQaCritiqueIssue, IChapterRequestBudget } from './types';
 import { isChapterBudgetExhaustedError } from './requestBudget';
+import { stripParagraphAnchors } from './paragraphAnchor';
 
 export interface TargetedParagraphRepairParams {
   sourceText: string;
@@ -596,7 +597,9 @@ export async function repairChapterCriticalIssuesDirect(
           contextName: 'targetedRepair',
         });
 
-        const candidatePara = normalizeTranslatedPunctuation(parsed.repairedParagraph)
+        const candidatePara = normalizeTranslatedPunctuation(
+          stripParagraphAnchors(parsed.repairedParagraph)
+        )
           .replace(/[\r\n]+/g, ' ')
           .trim();
         if (!candidatePara) {
@@ -1148,7 +1151,7 @@ export async function repairChapterCriticalIssuesDirect(
             }
           );
           const candidateTitle = stripTitleDecorators(
-            normalizeTranslatedPunctuation(parsedTitle.repairedTitle)
+            normalizeTranslatedPunctuation(stripParagraphAnchors(parsedTitle.repairedTitle))
               .replace(/[\r\n]+/g, ' ')
               .trim()
           );
@@ -1255,7 +1258,7 @@ export async function repairChapterCriticalIssuesDirect(
   });
 
   return {
-    repairedTranslatedText,
+    repairedTranslatedText: stripParagraphAnchors(repairedTranslatedText),
     updatedIssues,
     repairedParagraphIndices,
     rejectedParagraphIndices,

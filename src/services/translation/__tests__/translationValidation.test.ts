@@ -403,5 +403,56 @@ describe('classifyTranslationOutcome', () => {
       expect(budgetOut.canSplitRetry).toBe(false);
       expect(isNonSplittableInfrastructureError(budgetErr)).toBe(false);
     });
+
+    it('Feature 187: classifies JSON parse failure as split-retryable while keeping SCHEMA_INVALID terminal', () => {
+      const parseErr = new Error(
+        'Không thể phân tích dữ liệu JSON trả về từ AI trong ngữ cảnh [rawTranslation].'
+      );
+      const parseOut = classifyTranslationOutcome(parseErr);
+      expect(parseOut.type).toBe('RETRYABLE');
+      expect(parseOut.isRetryable).toBe(true);
+      expect(parseOut.canSplitRetry).toBe(true);
+      expect(parseOut.failureCause).toBe('malformed_format');
+
+      const schemaErr = new Error(
+        'Dữ liệu JSON từ AI trong ngữ cảnh [rawTranslation] không thỏa mãn cấu trúc yêu cầu.'
+      );
+      const schemaOut = classifyTranslationOutcome(schemaErr);
+      expect(schemaOut.type).toBe('TERMINAL');
+      expect(schemaOut.canSplitRetry).toBe(false);
+      expect(schemaOut.failureCause).toBe('malformed_format');
+    });
+
+    it('Feature 187: skips false missing-title error on clean unnumbered author notes while still catching raw Han or empty output', () => {
+      // Clean Vietnamese translation of 求打赏！ -> 0 issues
+      expect(
+        checkChapterTitleIntegrity({
+          sourceText: '求打赏！\n\n谢谢大家支持。',
+          translatedText: 'Cầu ủng hộ!\n\nCảm ơn mọi người đã ủng hộ.',
+          chapterTitle: '求打赏！',
+        })
+      ).toHaveLength(0);
+
+      // Untranslated Han first line on unnumbered author note -> raw_leak
+      const leakIssues = checkChapterTitleIntegrity({
+        sourceText: '求打赏！\n\n谢谢大家支持。',
+        translatedText: '求打赏！\n\nCảm ơn mọi người đã ủng hộ.',
+        chapterTitle: '求打赏！',
+      });
+      expect(leakIssues).toHaveLength(1);
+      expect(leakIssues[0].type).toBe('raw_leak');
+      expect(leakIssues[0].paragraphIndex).toBe(0);
+      expect(leakIssues[0].description.startsWith(TITLE_DEFECT_PREFIX)).toBe(true);
+
+      // Numbered chapter missing Vietnamese title -> still flagged as omission
+      const missingNumbered = checkChapterTitleIntegrity({
+        sourceText: '第二十七章 暗夜\n\n夜风吹过。',
+        translatedText: 'Gió đêm thổi qua.',
+        chapterTitle: '第二十七章 暗夜',
+      });
+      expect(missingNumbered).toHaveLength(1);
+      expect(missingNumbered[0].type).toBe('omission');
+      expect(missingNumbered[0].paragraphIndex).toBe(0);
+    });
   });
 });

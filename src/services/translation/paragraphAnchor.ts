@@ -19,8 +19,11 @@ export interface AnchoredParagraphParseResult {
   extraCount: number;
 }
 
-const LINE_START_ANCHOR_RE = /^[ \t]*<<P(\d+)>>[ \t]*/gm;
-const ANY_ANCHOR_TOKEN_RE = /<<P\d+>>[ \t]*/g;
+const LINE_START_ANCHOR_RE = /^[ \t]*(?:\*{1,2}|_{1,2}|[-•][ \t]+)?<<\s*P(\d+)\s*>>(?:\*{1,2}|_{1,2})?[ \t]*/gm;
+const ANY_ANCHOR_TOKEN_RE = /(?:\*{1,2}|_{1,2})?<<\s*P\d+\s*>>(?:\*{1,2}|_{1,2})?[ \t]*/g;
+const CANDIDATE_ANCHOR_SCAN_RE = /(?:\*{1,2}|_{1,2})?<<\s*P(\d+)\s*>>(?:\*{1,2}|_{1,2})?[ \t]*/g;
+const LINE_START_BULLET_PREFIX_RE = /(?:^|\n)[ \t]*[-•][ \t]+$/;
+const SENTENCE_END_BEFORE_INLINE_RE = /[.!?;:,…"”'»」』)）\]】]$/;
 
 function splitAnchorParagraphs(text: string): string[] {
   if (!text || typeof text !== 'string') return [];
@@ -32,7 +35,8 @@ function splitAnchorParagraphs(text: string): string[] {
 }
 
 /**
- * Gỡ sạch toàn bộ thẻ neo `<<Pk>>` khỏi chuỗi mà không làm hỏng cấu trúc xuống dòng.
+ * Gỡ sạch toàn bộ thẻ neo `<<Pk>>` (kể cả ký tự Markdown `*`/`**`/`_` dính sát)
+ * mà không làm hỏng cấu trúc xuống dòng.
  */
 export function stripParagraphAnchors(text: string): string {
   if (!text || typeof text !== 'string') return '';
@@ -61,8 +65,10 @@ export function encodeAnchoredParagraphs(text: string): AnchoredParagraphEncodin
 }
 
 /**
- * Tách và đối chiếu đầu ra AI dựa trên thẻ neo ở đầu dòng `<<Pk>>` (`1 <= k <= expectedCount`).
- * Chỉ khớp thẻ hợp lệ nằm ở đầu dòng để chuỗi `<<...>>` giữa câu trong truyện không làm gãy đoạn.
+ * Tách và đối chiếu đầu ra AI dựa trên thẻ neo `<<Pk>>` (`1 <= k <= expectedCount`).
+ * - Đầu dòng: chấp nhận cả thẻ bọc Markdown (`*<<P89>>`, `**<<P89>>**`, `- <<P89>>`, `• <<P89>>`).
+ * - Nội dòng: chỉ chấp nhận thẻ đứng sau dấu kết câu và tăng đơn điệu nghiêm ngặt
+ *   (`parsedNum > lastMatched && parsedNum <= expectedCount`) để tránh cắt nhầm token hệ thống/game.
  */
 export function parseAnchoredParagraphs(
   aiOutput: string,
@@ -88,18 +94,49 @@ export function parseAnchoredParagraphs(
   }> = [];
   let extraOutOfRangeMarkers = 0;
 
-  LINE_START_ANCHOR_RE.lastIndex = 0;
+  CANDIDATE_ANCHOR_SCAN_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = LINE_START_ANCHOR_RE.exec(normalized)) !== null) {
+  while ((match = CANDIDATE_ANCHOR_SCAN_RE.exec(normalized)) !== null) {
     const parsedNum = Number(match[1]);
-    if (Number.isInteger(parsedNum) && parsedNum >= 1 && parsedNum <= expectedCount) {
+    if (!Number.isInteger(parsedNum)) continue;
+
+    const lineStartIdx = normalized.lastIndexOf('\n', match.index - 1) + 1;
+    const prefixOnLine = normalized.slice(lineStartIdx, match.index);
+    const isLineStart = /^[ \t]*(?:[-•][ \t]+)?$/.test(prefixOnLine);
+
+    if (isLineStart) {
+      let effectiveMatchStart = match.index;
+      if (LINE_START_BULLET_PREFIX_RE.test(normalized.slice(lineStartIdx, match.index))) {
+        effectiveMatchStart = lineStartIdx;
+      }
+      if (parsedNum >= 1 && parsedNum <= expectedCount) {
+        markers.push({
+          oneBasedIndex: parsedNum,
+          matchStart: effectiveMatchStart,
+          contentStart: match.index + match[0].length,
+        });
+      } else if (parsedNum > expectedCount) {
+        extraOutOfRangeMarkers++;
+      }
+      continue;
+    }
+
+    // Thẻ nội dòng: chỉ nhận khi nằm sau dấu kết câu VÀ tăng đơn điệu nghiêm ngặt
+    const lastAccepted = markers.length > 0 ? markers[markers.length - 1].oneBasedIndex : 0;
+    const trimmedPrefix = prefixOnLine.replace(/[ \t]+$/, '');
+    if (
+      parsedNum >= 1 &&
+      parsedNum <= expectedCount &&
+      markers.length > 0 &&
+      parsedNum > lastAccepted &&
+      trimmedPrefix.length > 0 &&
+      SENTENCE_END_BEFORE_INLINE_RE.test(trimmedPrefix)
+    ) {
       markers.push({
         oneBasedIndex: parsedNum,
-        matchStart: match.index,
+        matchStart: lineStartIdx + trimmedPrefix.length,
         contentStart: match.index + match[0].length,
       });
-    } else if (Number.isInteger(parsedNum) && parsedNum > expectedCount) {
-      extraOutOfRangeMarkers++;
     }
   }
 

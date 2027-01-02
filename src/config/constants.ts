@@ -53,16 +53,28 @@ export const REQUEST_EFFICIENCY_CONFIG = {
   CONTENT_BLOCKED_MAX_SPLIT_DEPTH: 1,
   /** Ngưỡng tiền phân đoạn GĐ1 (token CN) cho model dòng flash-lite */
   FLASH_LITE_RAW_PRESPLIT_TOKENS: 1350,
+  /** Ngưỡng tiền phân đoạn GĐ1 (số đoạn) cho model dòng flash-lite */
+  FLASH_LITE_RAW_PRESPLIT_PARAGRAPHS: 65,
   /** Ngưỡng tiền phân đoạn GĐ2 (token CN) cho model dòng flash-lite */
   FLASH_LITE_POLISH_SOURCE_PRESPLIT_TOKENS: 1200,
   /** Ngưỡng tiền phân đoạn GĐ2 (token VI) cho model dòng flash-lite */
   FLASH_LITE_POLISH_RAW_PRESPLIT_TOKENS: 1500,
+  /** Ngưỡng tiền phân đoạn GĐ2 (số đoạn) cho model dòng flash-lite */
+  FLASH_LITE_POLISH_PRESPLIT_PARAGRAPHS: 65,
   /** Ngưỡng tiền phân đoạn GĐ1 mặc định cho model tiêu chuẩn */
   DEFAULT_RAW_PRESPLIT_TOKENS: 2000,
+  /** Ngưỡng tiền phân đoạn GĐ1 (số đoạn) mặc định cho model tiêu chuẩn */
+  DEFAULT_RAW_PRESPLIT_PARAGRAPHS: 100,
   /** Ngưỡng tiền phân đoạn GĐ2 (token CN) mặc định cho model tiêu chuẩn */
   DEFAULT_POLISH_SOURCE_PRESPLIT_TOKENS: 1500,
   /** Ngưỡng tiền phân đoạn GĐ2 (token VI) mặc định cho model tiêu chuẩn */
   DEFAULT_POLISH_RAW_PRESPLIT_TOKENS: 1800,
+  /** Ngưỡng tiền phân đoạn GĐ2 (số đoạn) mặc định cho model tiêu chuẩn */
+  DEFAULT_POLISH_PRESPLIT_PARAGRAPHS: 100,
+  /** Số phân đoạn tiền chia tối đa cho chương mật độ cao / ngoại cỡ */
+  MAX_PRESPLIT_PARTS: 6,
+  /** Số request tối thiểu dự phòng cho GĐ3 QA trước khi cho phép chạy GĐ2 lượt 2+ */
+  QA_BUDGET_RESERVE_BEFORE_SECONDARY_POLISH: 1,
   /** Giới hạn token đầu ra mặc định khi gọi Gemini API */
   DEFAULT_MAX_OUTPUT_TOKENS: 8192,
   /** Giới hạn token đầu ra mặc định cho model có thinking (tránh thought ăn hết ngân sách JSON) */

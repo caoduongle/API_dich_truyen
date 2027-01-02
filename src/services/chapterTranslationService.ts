@@ -36,9 +36,12 @@ import { ContinuityContext, DiscoveredEntity, DirectQaCritiqueIssue } from './tr
 import {
   buildChapterReviewEntry,
   classifyChapterDefect,
+  computePreSplitPartCount,
   createChapterRequestBudget,
   evaluateFinalPartialFallback,
+  stripParagraphAnchors,
 } from './translation/index';
+import { REQUEST_EFFICIENCY_CONFIG } from '../config/constants';
 import { getStoredChapterRequestBudget } from '../utils/requestBudgetStorage';
 import { requestEfficiencyTracker } from './requestEfficiencyTracker';
 import type { GeminiWaitStatusInfo } from './gemini/types';
@@ -484,6 +487,24 @@ export async function executeSingleChapterTranslation({
       lastPolishIsPartial = true;
       break;
     }
+    if (j >= 2 && !lastPolishIsPartial) {
+      const snap = chapterBudget.getSnapshot();
+      const estimatedRoundParts = computePreSplitPartCount({
+        sourceText: effectiveRawSourceText,
+        rawText: currentTextToPolish,
+        model: selectedModel,
+        stage: 'polish',
+      }).parts;
+      const requiredForSecondaryAndQa =
+        estimatedRoundParts + REQUEST_EFFICIENCY_CONFIG.QA_BUDGET_RESERVE_BEFORE_SECONDARY_POLISH;
+      if (snap.remainingRequests < requiredForSecondaryAndQa) {
+        addLog(
+          `${logPrefix} [Ngân sách request] Còn ${snap.remainingRequests}/${snap.maxRequests} request trước GĐ2 Lượt ${j} (cần ~${estimatedRoundParts} + ${REQUEST_EFFICIENCY_CONFIG.QA_BUDGET_RESERVE_BEFORE_SECONDARY_POLISH} cho QA) — dừng chuốt sớm, bảo lưu bản sạch Lượt ${j - 1} để dành ngân sách cho kiểm duyệt.`,
+          'info'
+        );
+        break;
+      }
+    }
     const strategy = getPolishStrategyForRound(j, polishCycles);
     const shouldExtract = isExtractionDuringTranslationEnabled && j === 1;
     if (j === 1 && isExtractionDuringTranslationEnabled) {
@@ -785,15 +806,17 @@ export async function executeSingleChapterTranslation({
   // ── Lưu kết quả ──
   const cleanRaw = ensureChapterNumberMatchesSource(
     effectiveRawSourceText,
-    hasFreshRaw
-      ? separateChapterTitleAndBody(firstDraft)
-      : (chapter.rawTranslation || separateChapterTitleAndBody(firstDraft)),
+    stripParagraphAnchors(
+      hasFreshRaw
+        ? separateChapterTitleAndBody(firstDraft)
+        : (chapter.rawTranslation || separateChapterTitleAndBody(firstDraft))
+    ),
     sanitizedChapterTitle
   );
   const cleanPolished = currentTextToPolish
     ? ensureChapterNumberMatchesSource(
         effectiveRawSourceText,
-        separateChapterTitleAndBody(currentTextToPolish),
+        stripParagraphAnchors(separateChapterTitleAndBody(currentTextToPolish)),
         sanitizedChapterTitle
       )
     : '';

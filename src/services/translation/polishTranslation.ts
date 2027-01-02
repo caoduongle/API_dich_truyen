@@ -15,7 +15,6 @@ import {
   validatePolishIntegrity,
   validateParagraphParity,
   countParagraphs,
-  estimateTokenCount,
   getPolishStrategyForRound,
   DiscoveredEntity,
   validateDiscoveredEntity,
@@ -34,7 +33,7 @@ import {
 } from './translationValidation';
 import { RATE_LIMIT_RECOVERY_CONFIG, REQUEST_EFFICIENCY_CONFIG } from '../../config/constants';
 import {
-  getSafePreSplitTokenThreshold,
+  computePreSplitPartCount,
   isChapterBudgetExhaustedError,
 } from './requestBudget';
 import {
@@ -302,11 +301,12 @@ export async function callPolishDirectCore(
   // Giải mã & gỡ sạch thẻ neo <<Pk>> trước khi kiểm tra tiêu đề và cấu trúc 1-1
   const parsedPolishAnchor = parseAnchoredParagraphs(finalPolishedTranslation, rawAnchorEncoding.expectedCount);
   if (parsedPolishAnchor.usedAnchors) {
+    const maxPolishSnapBack = Math.min(12, Math.max(3, Math.floor(rawAnchorEncoding.expectedCount * 0.12)));
     if (parsedPolishAnchor.missingIndices.length === 0 && parsedPolishAnchor.paragraphs.length > 0) {
       finalPolishedTranslation = parsedPolishAnchor.paragraphs.join('\n\n');
     } else if (
       parsedPolishAnchor.missingIndices.length >= 1 &&
-      parsedPolishAnchor.missingIndices.length <= 3 &&
+      parsedPolishAnchor.missingIndices.length <= maxPolishSnapBack &&
       rawAnchorEncoding.expectedCount > 0 &&
       parsedPolishAnchor.missingIndices.length / rawAnchorEncoding.expectedCount <= 0.25
     ) {
@@ -420,7 +420,7 @@ export async function callPolishDirectCore(
     : [];
 
   return {
-    polishedTranslation: finalPolishedTranslation,
+    polishedTranslation: stripParagraphAnchors(finalPolishedTranslation),
     discoveredEntities,
     successKeyIndex: response.successKeyIndex,
     isPartial: false,
@@ -459,18 +459,21 @@ export async function polishWithContentSplitDirect(
   };
   const getActiveElapsedMs = () => Math.max(0, Date.now() - callStartTime - accumulatedWaitMs);
 
-  // Tiền phân đoạn (Pre-split) theo ngưỡng an toàn từng model (Feature 185)
-  const polishThresholds = getSafePreSplitTokenThreshold(params.model, 'polish');
-  const polishRawLimit = polishThresholds.raw ?? REQUEST_EFFICIENCY_CONFIG.DEFAULT_POLISH_RAW_PRESPLIT_TOKENS;
-  const canPreSplitPolishByBudget = !params.requestBudget || params.requestBudget.canSpend(2);
-  if (
-    depth === 0 &&
-    !isPreSplit &&
-    canPreSplitPolishByBudget &&
-    (estimateTokenCount(sourceText) > polishThresholds.source ||
-      estimateTokenCount(rawTranslation) > polishRawLimit)
-  ) {
-    const bilingualChunks = splitBilingualAdaptively(sourceText, rawTranslation, 2);
+  // Tiền phân đoạn (Pre-split) theo cả ngưỡng token lẫn mật độ số đoạn (Feature 185 & 187)
+  const polishSplitPlan =
+    depth === 0 && !isPreSplit
+      ? computePreSplitPartCount({
+          sourceText,
+          rawText: rawTranslation,
+          model: params.model,
+          stage: 'polish',
+          maxBudgetAllowed: params.requestBudget
+            ? params.requestBudget.getSnapshot().remainingRequests
+            : undefined,
+        })
+      : { parts: 1, drivenByParagraphs: false };
+  if (depth === 0 && !isPreSplit && polishSplitPlan.parts > 1) {
+    const bilingualChunks = splitBilingualAdaptively(sourceText, rawTranslation, polishSplitPlan.parts);
 
     if (bilingualChunks.length > 1) {
       assertSourceSplitCoverage(
@@ -555,7 +558,7 @@ export async function polishWithContentSplitDirect(
         Boolean(params.requestBudget?.isExhausted()) ||
         polishedChunks.length < bilingualChunks.length;
       return {
-        polishedTranslation: formatted,
+        polishedTranslation: stripParagraphAnchors(formatted),
         discoveredEntities: [...discoveredEntitiesAll, ...reconciled.discoveredEntities],
         successKeyIndex: reconciled.lastSuccessKey,
         isPartial: reconciled.isPartial,
@@ -851,7 +854,7 @@ export async function polishWithContentSplitDirect(
     accumulatedTelemetry.executionDurationMs = Date.now() - callStartTime;
 
     return {
-      polishedTranslation: formattedPolished,
+      polishedTranslation: stripParagraphAnchors(formattedPolished),
       discoveredEntities: [...combinedEntities, ...reconciled.discoveredEntities],
       successKeyIndex: reconciled.lastSuccessKey,
       isPartial: reconciled.isPartial,

@@ -100,4 +100,104 @@ describe('chapterTranslationService deterministic QA fallback (Feature 178 / US1
     const savedChapter = saveSpy.mock.calls.at(-1)?.[0] as Chapter;
     expect(savedChapter.qaIssues?.some((i) => i.type === 'omission' && i.severity === 'critical')).toBe(true);
   });
+
+  it('Feature 187: stops secondary polish early to reserve QA budget without marking partial, and strips leaked anchors before saving', async () => {
+    const chapter: Chapter = {
+      id: 'chap-187-reserve',
+      title: '第一章 不要烧我！',
+      sourceText: [
+        '第一章 不要烧我！',
+        '第一段内容。',
+        '第二段内容。',
+      ].join('\n\n'),
+      rawTranslation: '',
+      polishedTranslation: '',
+      paragraphs: [],
+      translatedLines: [],
+      status: 'not_started',
+      createdAt: '2027-01-02T00:00:00.000Z',
+      updatedAt: '2027-01-02T00:00:00.000Z',
+    };
+
+    vi.spyOn(db, 'getChapterFromDB').mockResolvedValue(chapter);
+    const saveSpy = vi.spyOn(db, 'saveChapterToDB').mockResolvedValue(undefined);
+
+    vi.spyOn(directEngine, 'translateRawDirect').mockImplementation(async (args) => {
+      for (let i = 0; i < 6; i++) {
+        args.requestBudget?.recordProviderAttempt('raw');
+      }
+      return {
+        rawTranslation: [
+          'Chương 1: Đừng thiêu tôi!',
+          'Nội dung đoạn một.',
+          'Nội dung đoạn hai.',
+        ].join('\n\n'),
+        discoveredEntities: [],
+        successKeyIndex: 0,
+        isPartial: false,
+      };
+    });
+
+    const polishSpy = vi
+      .spyOn(directEngine, 'polishTranslationDirect')
+      .mockImplementation(async (args) => {
+        for (let i = 0; i < 5; i++) {
+          args.requestBudget?.recordProviderAttempt('polish');
+        }
+        return {
+          polishedTranslation: [
+            'Chương 1: Đừng thiêu tôi!',
+            'Nội dung đoạn một! *<<P2>>',
+            'Nội dung đoạn hai.',
+          ].join('\n\n'),
+          discoveredEntities: [],
+          successKeyIndex: 0,
+          isPartial: false,
+        };
+      });
+
+    const qaSpy = vi.spyOn(directEngine, 'qaCritiqueDirect').mockImplementation(async (args) => {
+      args.requestBudget?.recordProviderAttempt('qa');
+      return {
+        isValid: true,
+        issues: [],
+        successKeyIndex: 0,
+      };
+    });
+
+    const logs: string[] = [];
+    const result = await executeSingleChapterTranslation({
+      chapterMeta: {
+        id: chapter.id,
+        title: chapter.title,
+        status: 'not_started',
+        createdAt: chapter.createdAt,
+        updatedAt: chapter.updatedAt,
+      },
+      glossarySnapshot: [],
+      signal: new AbortController().signal,
+      logPrefix: '[Chương 1]',
+      startKeyIndex: 0,
+      projState: { genre: 'Linh Dị', tone: 'Kịch tính', description: '' },
+      apiKeys: ['key-1'],
+      selectedModel: 'gemini-3.5-flash-lite',
+      polishCycles: 2,
+      autoTranslateMode: 'from_scratch',
+      additionalInstructions: '',
+      isExtractionDuringTranslationEnabled: false,
+      enableAiQaCritique: true,
+      enableSegmentTranslation: false,
+      enableAutoTargetedRepair: false,
+      addLog: (msg) => logs.push(msg),
+    });
+
+    expect(polishSpy).toHaveBeenCalledTimes(1);
+    expect(qaSpy).toHaveBeenCalledTimes(1);
+    expect(logs.some((l) => l.includes('dừng chuốt sớm'))).toBe(true);
+    expect(Boolean(result.hasPartialFallback)).toBe(false);
+
+    const savedChapter = saveSpy.mock.calls.at(-1)?.[0] as Chapter;
+    expect(savedChapter.polishedTranslation).not.toContain('<<P');
+    expect(savedChapter.polishedTranslation).not.toContain('*');
+  });
 });
