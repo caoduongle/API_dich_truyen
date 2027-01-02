@@ -77,6 +77,7 @@ export interface ClassifyChapterDefectParams {
   executionSucceeded?: boolean;
   chapterStatus?: ChapterStatus;
   chapterTitle?: string;
+  extraReasons?: string[];
 }
 
 /**
@@ -95,7 +96,11 @@ export function classifyChapterDefect(
     executionSucceeded = true,
     chapterStatus,
     chapterTitle,
+    extraReasons = [],
   } = params;
+  const cleanExtraReasons = Array.isArray(extraReasons)
+    ? extraReasons.map((r) => (typeof r === 'string' ? r.trim() : '')).filter(Boolean)
+    : [];
 
   const cleanSource = (sourceText || '').trim();
   const cleanTranslated = (translatedText || '').trim();
@@ -216,7 +221,10 @@ export function classifyChapterDefect(
       extraBodyCount > 0 ||
       titleIntegrityIssues.length > 0);
   const hasLocalDefects =
-    unresolvedCriticals.length > 0 || isPartialFallback || hasDeterministicStructuralOrHanDefects;
+    unresolvedCriticals.length > 0 ||
+    isPartialFallback ||
+    hasDeterministicStructuralOrHanDefects ||
+    cleanExtraReasons.length > 0;
 
   if (!isSevere && !hasLocalDefects) {
     return {
@@ -294,9 +302,13 @@ export function classifyChapterDefect(
   }));
 
   const affectedParagraphIndices = Array.from(indexSet).sort((a, b) => a - b);
-  const defectSummary = isSevere
+  const baseSummary = isSevere
     ? severeReasons[0] || summarizeDefectCounts(defectCounts)
     : summarizeDefectCounts(defectCounts);
+  const defectSummary =
+    cleanExtraReasons.length > 0
+      ? [baseSummary, ...cleanExtraReasons].filter(Boolean).join('; ')
+      : baseSummary;
 
   return {
     severity: isSevere ? 'severe' : 'local',

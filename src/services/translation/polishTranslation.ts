@@ -25,13 +25,18 @@ import { ensureChapterNumberMatchesSource } from '../../lib/chapterTitle';
 import {
   DirectPolishTranslationParams,
   DirectPolishTranslationResult,
+  TranslationFailureCause,
 } from './types';
 import {
   classifyTranslationOutcome,
   createLinkedAbortScope,
   isNonSplittableInfrastructureError,
 } from './translationValidation';
-import { RATE_LIMIT_RECOVERY_CONFIG } from '../../config/constants';
+import { RATE_LIMIT_RECOVERY_CONFIG, REQUEST_EFFICIENCY_CONFIG } from '../../config/constants';
+import {
+  getSafePreSplitTokenThreshold,
+  isChapterBudgetExhaustedError,
+} from './requestBudget';
 import {
   normalizeTranslatedPunctuation,
   realignParagraphStructure,
@@ -101,21 +106,28 @@ async function reconcileAndVerifyMergedPolishChunks(options: {
 
     for (const slotIdx of candidates) {
       if (callsUsed >= 2 || params.signal?.aborted) break;
+      if (params.requestBudget && !params.requestBudget.canSpend(1)) {
+        partialFlag = true;
+        break;
+      }
       const remMs = getRemainingDeadlineMs();
       if (typeof remMs === 'number' && remMs <= 150) break;
 
       callsUsed++;
       try {
-        const retryRes = await callPolishDirectCore({
-          ...params,
-          sourceText: chunks[slotIdx].sourceText,
-          rawTranslation: chunks[slotIdx].rawText,
-          glossary: [...(params.glossary || [])],
-          startKeyIndex: keyIdx,
-          isRetry: true,
-          continuity: undefined,
-          cumulativeTimeoutMs: remMs,
-        });
+        const retryRes = await callPolishDirectCore(
+          {
+            ...params,
+            sourceText: chunks[slotIdx].sourceText,
+            rawTranslation: chunks[slotIdx].rawText,
+            glossary: [...(params.glossary || [])],
+            startKeyIndex: keyIdx,
+            isRetry: true,
+            continuity: undefined,
+            cumulativeTimeoutMs: remMs,
+          },
+          'chunk_overwrite'
+        );
         const candidateChunks = [...resolvedChunks];
         candidateChunks[slotIdx] = retryRes.polishedTranslation;
         const nextCheck = detectCrossChunkOverwrite({
@@ -132,6 +144,10 @@ async function reconcileAndVerifyMergedPolishChunks(options: {
           check = nextCheck;
         }
       } catch (retryErr: unknown) {
+        if (isChapterBudgetExhaustedError(retryErr)) {
+          partialFlag = true;
+          break;
+        }
         if (isNonSplittableInfrastructureError(retryErr)) {
           throw retryErr;
         }
@@ -175,7 +191,8 @@ async function reconcileAndVerifyMergedPolishChunks(options: {
  * Gọi Gemini API đơn lẻ cho 1 khối văn bản chuốt văn
  */
 export async function callPolishDirectCore(
-  params: DirectPolishTranslationParams
+  params: DirectPolishTranslationParams,
+  callerRecoveryCause?: TranslationFailureCause
 ): Promise<DirectPolishTranslationResult> {
   const {
     sourceText,
@@ -236,6 +253,9 @@ export async function callPolishDirectCore(
     enableProactivePacing: true,
     autoWaitForCooldown: true,
     ...(params.onWaitStatus ? { onWaitStatus: params.onWaitStatus } : {}),
+    ...(params.requestBudget
+      ? params.requestBudget.buildProviderHooks('polish', callerRecoveryCause)
+      : {}),
   });
 
   const parseResult = parseGeminiStructuredResponseWithState<PolishTranslationResponse>(response.text, {
@@ -414,7 +434,8 @@ export async function callPolishDirectCore(
 export async function polishWithContentSplitDirect(
   params: DirectPolishTranslationParams,
   depth = 0,
-  isPreSplit = false
+  isPreSplit = false,
+  recoveryCause?: TranslationFailureCause
 ): Promise<DirectPolishTranslationResult> {
   const { sourceText, rawTranslation, apiKeys, startKeyIndex = 0 } = params;
 
@@ -438,8 +459,17 @@ export async function polishWithContentSplitDirect(
   };
   const getActiveElapsedMs = () => Math.max(0, Date.now() - callStartTime - accumulatedWaitMs);
 
-  // Tiền phân đoạn (Pre-split) nếu văn bản dài (> 1500 token tiếng Trung hoặc > 1800 token tiếng Việt) ở lượt gọi đầu
-  if (depth === 0 && !isPreSplit && (estimateTokenCount(sourceText) > 1500 || estimateTokenCount(rawTranslation) > 1800)) {
+  // Tiền phân đoạn (Pre-split) theo ngưỡng an toàn từng model (Feature 185)
+  const polishThresholds = getSafePreSplitTokenThreshold(params.model, 'polish');
+  const polishRawLimit = polishThresholds.raw ?? REQUEST_EFFICIENCY_CONFIG.DEFAULT_POLISH_RAW_PRESPLIT_TOKENS;
+  const canPreSplitPolishByBudget = !params.requestBudget || params.requestBudget.canSpend(2);
+  if (
+    depth === 0 &&
+    !isPreSplit &&
+    canPreSplitPolishByBudget &&
+    (estimateTokenCount(sourceText) > polishThresholds.source ||
+      estimateTokenCount(rawTranslation) > polishRawLimit)
+  ) {
     const bilingualChunks = splitBilingualAdaptively(sourceText, rawTranslation, 2);
 
     if (bilingualChunks.length > 1) {
@@ -521,18 +551,44 @@ export async function polishWithContentSplitDirect(
       );
       preSplitTelemetry.executionDurationMs = Date.now() - callStartTime;
 
+      const anyBudgetExhausted =
+        Boolean(params.requestBudget?.isExhausted()) ||
+        polishedChunks.length < bilingualChunks.length;
       return {
         polishedTranslation: formatted,
         discoveredEntities: [...discoveredEntitiesAll, ...reconciled.discoveredEntities],
         successKeyIndex: reconciled.lastSuccessKey,
         isPartial: reconciled.isPartial,
+        ...(anyBudgetExhausted ? { budgetExhausted: true } : {}),
         telemetry: preSplitTelemetry,
       };
     }
   }
 
+  // Feature 185: Chặn gửi lại nội dung bị chặn hoặc khi cạn ngân sách request
+  if (
+    params.requestBudget?.hasRejectedContent(sourceText || rawTranslation) ||
+    (params.requestBudget && !params.requestBudget.canSpend(1))
+  ) {
+    const isBudgetOut = Boolean(params.requestBudget?.isExhausted());
+    return {
+      polishedTranslation: ensureChapterNumberMatchesSource(
+        sourceText || rawTranslation,
+        rawTranslation
+      ),
+      discoveredEntities: [],
+      successKeyIndex: startKeyIndex,
+      isPartial: true,
+      ...(isBudgetOut ? { budgetExhausted: true } : {}),
+      telemetry: recordSplitEvent(createEmptyTelemetry(), {
+        isFallback: true,
+        failedKey: isBudgetOut ? `polish-budget-${depth}` : `polish-rejected-dup-${depth}`,
+      }),
+    };
+  }
+
   try {
-    const coreResult = await callPolishDirectCore(paramsWithWaitTracking);
+    const coreResult = await callPolishDirectCore(paramsWithWaitTracking, recoveryCause);
     return {
       ...coreResult,
       isPartial: false,
@@ -542,7 +598,49 @@ export async function polishWithContentSplitDirect(
       },
     };
   } catch (error: any) {
+    if (isChapterBudgetExhaustedError(error)) {
+      return {
+        polishedTranslation: ensureChapterNumberMatchesSource(
+          sourceText || rawTranslation,
+          rawTranslation
+        ),
+        discoveredEntities: [],
+        successKeyIndex: startKeyIndex,
+        isPartial: true,
+        budgetExhausted: true,
+        telemetry: recordSplitEvent(createEmptyTelemetry(), {
+          isFallback: true,
+          failedKey: `polish-budget-caught-${depth}`,
+        }),
+      };
+    }
+
     const outcome = classifyTranslationOutcome(error);
+    if (outcome.isContentBlocked) {
+      params.requestBudget?.markContentRejected(sourceText || rawTranslation);
+    }
+    if (
+      outcome.reason === 'RECITATION_BLOCKED' ||
+      (outcome.isContentBlocked &&
+        depth >= REQUEST_EFFICIENCY_CONFIG.CONTENT_BLOCKED_MAX_SPLIT_DEPTH) ||
+      (params.requestBudget && !params.requestBudget.canSpend(1))
+    ) {
+      const isBudgetOut = Boolean(params.requestBudget?.isExhausted());
+      return {
+        polishedTranslation: ensureChapterNumberMatchesSource(
+          sourceText || rawTranslation,
+          rawTranslation
+        ),
+        discoveredEntities: [],
+        successKeyIndex: startKeyIndex,
+        isPartial: true,
+        ...(isBudgetOut ? { budgetExhausted: true } : {}),
+        telemetry: recordSplitEvent(createEmptyTelemetry(), {
+          isFallback: true,
+          failedKey: `polish-capped-${depth}`,
+        }),
+      };
+    }
     if (!outcome.canSplitRetry || params.signal?.aborted || isNonSplittableInfrastructureError(error)) {
       throw error;
     }
@@ -669,9 +767,23 @@ export async function polishWithContentSplitDirect(
                 continuity: undefined,
               },
               depth + 1,
-              true
+              true,
+              outcome.failureCause
             );
           } catch (partErr: any) {
+            if (isChapterBudgetExhaustedError(partErr)) {
+              return {
+                polishedTranslation: chunk.rawText,
+                discoveredEntities: [],
+                successKeyIndex: staggeredKeyIndex,
+                isPartial: true,
+                budgetExhausted: true,
+                telemetry: recordSplitEvent(createEmptyTelemetry(), {
+                  isFallback: true,
+                  failedKey: `polish-chunk-budget-${depth}`,
+                }),
+              };
+            }
             if (splitScope.signal.aborted || isNonSplittableInfrastructureError(partErr)) {
               if (!firstFatalError && (partErr as { name?: string })?.name !== 'AbortError') {
                 firstFatalError = partErr;
@@ -705,6 +817,8 @@ export async function polishWithContentSplitDirect(
     }
 
     const hasPartial = results.some((r) => r.isPartial);
+    const hasBudgetExhausted =
+      results.some((r) => r.budgetExhausted) || Boolean(params.requestBudget?.isExhausted());
     const polishedChunks = results.map((r) => r.polishedTranslation);
     const combinedEntities = results.flatMap((r) => r.discoveredEntities || []);
     const lastSuccessKey = results.findLast((r) => !r.isPartial)?.successKeyIndex ?? results[results.length - 1].successKeyIndex;
@@ -741,6 +855,7 @@ export async function polishWithContentSplitDirect(
       discoveredEntities: [...combinedEntities, ...reconciled.discoveredEntities],
       successKeyIndex: reconciled.lastSuccessKey,
       isPartial: reconciled.isPartial,
+      ...(hasBudgetExhausted ? { budgetExhausted: true } : {}),
       telemetry: accumulatedTelemetry,
     };
   }

@@ -54,6 +54,7 @@ export async function qaCritiqueDirect(
     enableProactivePacing: true,
     autoWaitForCooldown: true,
     ...(params.onWaitStatus ? { onWaitStatus: params.onWaitStatus } : {}),
+    ...(params.requestBudget ? params.requestBudget.buildProviderHooks('qa') : {}),
   });
 
   const parsed = parseGeminiStructuredResponse<QaCritiqueResponse>(response.text, {

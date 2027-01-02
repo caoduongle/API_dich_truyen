@@ -4,6 +4,7 @@ import {
   checkGlossaryCompliance,
   classifyTranslationOutcome,
   isAdaptiveSplitRetryableError,
+  isNonSplittableInfrastructureError,
   runDeterministicTranslationChecks,
   TITLE_DEFECT_PREFIX,
 } from '../translationValidation';
@@ -360,6 +361,47 @@ describe('classifyTranslationOutcome', () => {
         includeStructureParity: true,
       });
       expect(shortClean.filter((i) => i.type === 'repetition')).toHaveLength(0);
+    });
+
+    it('Feature 185: routes RECITATION_BLOCKED, OUTPUT_TRUNCATED, EMPTY_RESPONSE, and CHAPTER_BUDGET_EXHAUSTED with failureCause', () => {
+      const recitationErr = new GeminiRequestError('Recitation', {
+        code: 'RECITATION_BLOCKED',
+        category: 'CONTENT_BLOCKED',
+        isRetryable: false,
+      });
+      const recOut = classifyTranslationOutcome(recitationErr);
+      expect(recOut.canSplitRetry).toBe(false);
+      expect(recOut.isContentBlocked).toBe(true);
+      expect(recOut.failureCause).toBe('content_blocked');
+
+      const truncErr = new GeminiRequestError('Truncated', {
+        code: 'OUTPUT_TRUNCATED',
+        category: 'OUTPUT_TRUNCATED',
+        isRetryable: false,
+      });
+      const truncOut = classifyTranslationOutcome(truncErr);
+      expect(truncOut.type).toBe('RETRYABLE');
+      expect(truncOut.canSplitRetry).toBe(true);
+      expect(truncOut.failureCause).toBe('output_truncated');
+
+      const emptyErr = new GeminiRequestError('AI trả về phản hồi rỗng.', {
+        code: 'EMPTY_RESPONSE',
+        category: 'EMPTY_RESPONSE',
+        isRetryable: true,
+      });
+      const emptyOut = classifyTranslationOutcome(emptyErr);
+      expect(emptyOut.canSplitRetry).toBe(true);
+      expect(emptyOut.failureCause).toBe('empty_unknown');
+
+      const budgetErr = new GeminiRequestError('Budget exhausted', {
+        code: 'CHAPTER_BUDGET_EXHAUSTED',
+        category: 'BUDGET_EXHAUSTED',
+        isRetryable: false,
+      });
+      const budgetOut = classifyTranslationOutcome(budgetErr);
+      expect(budgetOut.type).toBe('TERMINAL');
+      expect(budgetOut.canSplitRetry).toBe(false);
+      expect(isNonSplittableInfrastructureError(budgetErr)).toBe(false);
     });
   });
 });

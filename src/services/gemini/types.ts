@@ -8,7 +8,10 @@ export type ClassifiedErrorCategory =
   | 'AUTH_FAILURE'         // Khóa không hợp lệ, 401/403
   | 'RESOURCE_NOT_FOUND'   // Mô hình hoặc tài nguyên không tồn tại, 404 (non-retryable)
   | 'SERVICE_OVERLOAD'     // 503 / 500 Gemini backend quá tải
-  | 'CONTENT_BLOCKED'      // Bộ lọc an toàn (Safety Filter)
+  | 'CONTENT_BLOCKED'      // Bộ lọc an toàn / RECITATION
+  | 'OUTPUT_TRUNCATED'     // Chạm giới hạn MAX_TOKENS đầu ra
+  | 'EMPTY_RESPONSE'       // Phản hồi trống không rõ nguyên nhân
+  | 'BUDGET_EXHAUSTED'     // Chạm trần ngân sách request của chương
   | 'NETWORK_FAILURE'      // Mất mạng, timeout, CORS/CSP
   | 'UNRECOGNIZED';
 
@@ -52,6 +55,13 @@ export interface GeminiWaitStatusInfo {
   silent?: boolean;
 }
 
+export interface ProviderAttemptInfo {
+  keyIndex: number;
+  model: string;
+  attemptNumber: number;
+  internalRetryCause?: 'transient_service' | 'empty_unknown' | 'malformed_format';
+}
+
 export interface DirectGeminiRequestOptions {
   prompt: string;
   systemInstruction?: string;
@@ -59,6 +69,7 @@ export interface DirectGeminiRequestOptions {
   model?: string;
   temperature?: number;
   topP?: number;
+  maxOutputTokens?: number;
   apiKeys?: string[];
   startKeyIndex?: number;
   signal?: AbortSignal;
@@ -70,6 +81,8 @@ export interface DirectGeminiRequestOptions {
   maxTotalRpmWaitMs?: number;
   maxOverloadRetries?: number;
   onWaitStatus?: (info: GeminiWaitStatusInfo) => void;
+  canAttemptProviderCall?: () => boolean;
+  onProviderAttempt?: (info: ProviderAttemptInfo) => void;
 }
 
 export interface DirectGeminiResponse {
@@ -79,6 +92,10 @@ export interface DirectGeminiResponse {
 
 export type GeminiErrorCode =
   | 'CONTENT_BLOCKED'
+  | 'RECITATION_BLOCKED'
+  | 'OUTPUT_TRUNCATED'
+  | 'EMPTY_RESPONSE'
+  | 'CHAPTER_BUDGET_EXHAUSTED'
   | 'ALL_KEYS_EXHAUSTED'
   | 'RESOURCE_NOT_FOUND'
   | 'BAD_REQUEST'

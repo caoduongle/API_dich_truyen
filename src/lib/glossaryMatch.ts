@@ -1476,3 +1476,149 @@ export function classifyDiscoveredEntitiesForGlossary(params: {
 
   return { newGlossaryItems, newPendingItems };
 }
+
+export interface PatchLeftoverGlossaryResult {
+  patchedText: string;
+  patchedCount: number;
+}
+
+/**
+ * Vá trực tiếp chữ Hán còn sót khi TOÀN BỘ cụm chữ Hán liên tiếp khớp 100% mục trong từ điển (0 request).
+ * Tuyệt đối không thay thế một phần bên trong mệnh đề tiếng Trung dài để tránh tạo văn bản lai Hán-Việt hỏng.
+ */
+export function patchLeftoverGlossaryTerms(
+  text: string,
+  glossary: GlossaryItem[] = []
+): PatchLeftoverGlossaryResult {
+  if (!text || !Array.isArray(glossary) || glossary.length === 0) {
+    return { patchedText: text, patchedCount: 0 };
+  }
+
+  const resolvedTerms = resolveGlossaryConflicts(
+    glossary.filter(
+      (g) =>
+        g &&
+        typeof g.chinese === 'string' &&
+        g.chinese.trim().length > 0 &&
+        typeof g.vietnamese === 'string' &&
+        g.vietnamese.trim().length > 0 &&
+        HAN_CHAR_REGEX.test(g.chinese)
+    )
+  ).resolved;
+
+  if (resolvedTerms.length === 0) {
+    return { patchedText: text, patchedCount: 0 };
+  }
+
+  const termEntries: Array<{ key: string; vietnamese: string }> = [];
+  const seenKeys = new Set<string>();
+  for (const item of resolvedTerms) {
+    const cleanVi = item.vietnamese.trim();
+    const forms = [item.chinese, ...(Array.isArray(item.variants) ? item.variants : [])];
+    for (const form of forms) {
+      const cleanForm = typeof form === 'string' ? form.trim() : '';
+      if (!cleanForm || !HAN_CHAR_REGEX.test(cleanForm)) continue;
+      const canon = canonicalizeHan(cleanForm);
+      if (canon && !seenKeys.has(canon)) {
+        seenKeys.add(canon);
+        termEntries.push({ key: canon, vietnamese: cleanVi });
+      }
+    }
+  }
+  termEntries.sort((a, b) => b.key.length - a.key.length);
+
+  const exactSingleChar = new Map<string, string>();
+  const multiCharTerms: Array<{ key: string; vietnamese: string }> = [];
+  for (const entry of termEntries) {
+    if (entry.key.length === 1) {
+      exactSingleChar.set(entry.key, entry.vietnamese);
+    } else {
+      multiCharTerms.push(entry);
+    }
+  }
+
+  const tryCoverRun = (hanRun: string): string | null => {
+    const canonRun = canonicalizeHan(hanRun);
+    if (!canonRun) return null;
+    if (canonRun.length === 1) {
+      return exactSingleChar.get(canonRun) ?? null;
+    }
+
+    const parts: string[] = [];
+    let pos = 0;
+    while (pos < canonRun.length) {
+      let matched: { key: string; vietnamese: string } | null = null;
+      for (const candidate of multiCharTerms) {
+        if (canonRun.startsWith(candidate.key, pos)) {
+          matched = candidate;
+          break;
+        }
+      }
+      if (!matched) {
+        return null;
+      }
+      parts.push(matched.vietnamese);
+      pos += matched.key.length;
+    }
+    return parts.join(' ');
+  };
+
+  let patchedCount = 0;
+  const lines = text.split('\n');
+  const patchedLines = lines.map((line, lineIdx) => {
+    if (!HAN_CHAR_REGEX.test(line)) return line;
+    const isProtectedTitleSpan =
+      lineIdx === 0 ? findChapterNumberPrefixSpan(line) : null;
+
+    // Bỏ qua mọi vùng nằm trong ngoặc vuông [...]
+    let out = '';
+    let i = 0;
+    while (i < line.length) {
+      if (isProtectedTitleSpan && i >= isProtectedTitleSpan.start && i < isProtectedTitleSpan.end) {
+        out += line.slice(i, isProtectedTitleSpan.end);
+        i = isProtectedTitleSpan.end;
+        continue;
+      }
+      if (line[i] === '[') {
+        const closeIdx = line.indexOf(']', i + 1);
+        if (closeIdx !== -1) {
+          out += line.slice(i, closeIdx + 1);
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      if (HAN_CHAR_REGEX.test(line[i])) {
+        let j = i + 1;
+        while (j < line.length && HAN_CHAR_REGEX.test(line[j])) {
+          j++;
+        }
+        // Tránh vá nhân đôi hoặc che lấp mệnh đề chưa dịch dạng ChữHán[TênViệt]ChữHán...
+        let isInlineAnnotatedClause = false;
+        if (line[j] === '[') {
+          const closeIdx = line.indexOf(']', j + 1);
+          if (closeIdx !== -1) {
+            isInlineAnnotatedClause = true;
+          }
+        }
+        const run = line.slice(i, j);
+        const replacement = isInlineAnnotatedClause ? null : tryCoverRun(run);
+        if (replacement !== null) {
+          out += replacement;
+          patchedCount++;
+        } else {
+          out += run;
+        }
+        i = j;
+        continue;
+      }
+      out += line[i];
+      i++;
+    }
+    return out;
+  });
+
+  return {
+    patchedText: patchedCount > 0 ? patchedLines.join('\n') : text,
+    patchedCount,
+  };
+}

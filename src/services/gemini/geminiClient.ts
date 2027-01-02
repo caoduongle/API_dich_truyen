@@ -4,8 +4,9 @@
  */
 
 import { localQuotaTracker, type KeyHealthOptions } from '../localQuotaTracker';
-import { AI_SERVICE_CONFIG, RATE_LIMIT_RECOVERY_CONFIG } from '../../config/constants';
+import { AI_SERVICE_CONFIG, RATE_LIMIT_RECOVERY_CONFIG, REQUEST_EFFICIENCY_CONFIG } from '../../config/constants';
 import { getStoredCustomLimits } from '../../utils/customLimitsStorage';
+import { stripModelThinkingBlocks } from '../../lib/text';
 import { DirectGeminiRequestOptions, DirectGeminiResponse, GeminiRequestError } from './types';
 import { normalizeModelName, buildEndpointUrl, buildPayload } from './geminiRequestBuilder';
 import { executeGeminiFetch, formatGeminiNetworkError } from './geminiTransport';
@@ -21,16 +22,99 @@ import {
   createServiceOverloadError,
 } from './geminiKeyScheduler';
 
+const CONTENT_BLOCK_REASONS = new Set([
+  'SAFETY',
+  'PROHIBITED_CONTENT',
+  'BLOCKLIST',
+  'SPII',
+  'IMAGE_SAFETY',
+]);
+
+/**
+ * Trích xuất toàn bộ nội dung văn bản không phải suy nghĩ (`thought: true`) từ mọi phần của candidate.
+ */
+export function extractCandidateText(candidate: any): string {
+  const parts = candidate?.content?.parts;
+  if (!Array.isArray(parts) || parts.length === 0) {
+    return '';
+  }
+  const combined = parts
+    .filter((part: any) => part && part.thought !== true && typeof part.text === 'string')
+    .map((part: any) => part.text as string)
+    .join('');
+  return stripModelThinkingBlocks(combined);
+}
+
+/**
+ * Phân loại nguyên nhân chính xác khi candidate trả về nội dung rỗng (tránh xoay 8 khóa mù).
+ */
+export function classifyEmptyCandidate(candidate: any, promptFeedback: any): GeminiRequestError {
+  const finishReason = String(candidate?.finishReason || '').toUpperCase();
+  const blockReason = String(promptFeedback?.blockReason || '').toUpperCase();
+
+  if (CONTENT_BLOCK_REASONS.has(finishReason) || CONTENT_BLOCK_REASONS.has(blockReason)) {
+    return new GeminiRequestError('Nội dung văn bản bị bộ lọc an toàn của AI từ chối.', {
+      code: 'CONTENT_BLOCKED',
+      category: 'CONTENT_BLOCKED',
+      status: 200,
+      isRetryable: false,
+    });
+  }
+
+  if (finishReason === 'RECITATION' || blockReason === 'RECITATION') {
+    return new GeminiRequestError('Nội dung văn bản bị AI từ chối do trùng lặp trích dẫn (RECITATION).', {
+      code: 'RECITATION_BLOCKED',
+      category: 'CONTENT_BLOCKED',
+      status: 200,
+      isRetryable: false,
+    });
+  }
+
+  if (finishReason === 'MAX_TOKENS') {
+    return new GeminiRequestError('Phản hồi AI bị cắt ngang do chạm giới hạn độ dài đầu ra (MAX_TOKENS).', {
+      code: 'OUTPUT_TRUNCATED',
+      category: 'OUTPUT_TRUNCATED',
+      status: 200,
+      isRetryable: false,
+    });
+  }
+
+  return new GeminiRequestError('AI trả về phản hồi rỗng.', {
+    code: 'EMPTY_RESPONSE',
+    category: 'EMPTY_RESPONSE',
+    status: 200,
+    isRetryable: true,
+  });
+}
+
 export async function callGemini(
   options: DirectGeminiRequestOptions & { schema?: Record<string, any> }
 ): Promise<DirectGeminiResponse> {
+  if (options.canAttemptProviderCall && !options.canAttemptProviderCall()) {
+    throw new GeminiRequestError(
+      'CHAPTER_BUDGET_EXHAUSTED: Đạt trần ngân sách request của chương.',
+      {
+        code: 'CHAPTER_BUDGET_EXHAUSTED',
+        category: 'BUDGET_EXHAUSTED',
+        isRetryable: false,
+      }
+    );
+  }
+
   localQuotaTracker.recordLogicalStart();
 
   try {
     return await executeLogicalGeminiCallWithRecovery(options);
   } catch (err: unknown) {
-    const isAbort = (err as { name?: string })?.name === 'AbortError';
-    if (!isAbort) {
+    const errObj = (err && typeof err === 'object' ? err : {}) as {
+      name?: string;
+      code?: string;
+      category?: string;
+    };
+    const isAbort = errObj.name === 'AbortError';
+    const isBudgetExhausted =
+      errObj.code === 'CHAPTER_BUDGET_EXHAUSTED' || errObj.category === 'BUDGET_EXHAUSTED';
+    if (!isAbort && !isBudgetExhausted) {
       localQuotaTracker.recordLogicalFailure();
     }
     throw err;
@@ -194,6 +278,9 @@ async function executeLogicalGeminiCallAttempt(
   const overallDeadlineMs = options.timeoutMs ?? 60_000;
 
   let lastError: GeminiRequestError | Error | null = null;
+  let emptyResponseRetries = 0;
+  let httpAttemptSeq = 0;
+  let pendingInternalRetryCause: 'transient_service' | 'empty_unknown' | undefined = undefined;
 
   while (attemptsCount < rawKeys.length) {
     const elapsedMs = Date.now() - logicalStartTime;
@@ -223,7 +310,27 @@ async function executeLogicalGeminiCallAttempt(
       continue;
     }
 
+    if (options.canAttemptProviderCall && !options.canAttemptProviderCall()) {
+      throw new GeminiRequestError(
+        'CHAPTER_BUDGET_EXHAUSTED: Đạt trần ngân sách request của chương.',
+        {
+          code: 'CHAPTER_BUDGET_EXHAUSTED',
+          category: 'BUDGET_EXHAUSTED',
+          isRetryable: false,
+        }
+      );
+    }
+
     const callStartTime = Date.now();
+    httpAttemptSeq++;
+    const attemptRetryCause = pendingInternalRetryCause;
+    pendingInternalRetryCause = undefined;
+    options.onProviderAttempt?.({
+      keyIndex: currentKeyIdx,
+      model: modelName,
+      attemptNumber: httpAttemptSeq,
+      ...(attemptRetryCause ? { internalRetryCause: attemptRetryCause } : {}),
+    });
     localQuotaTracker.recordProviderAttempt(currentKey, modelName, callStartTime);
     let attemptFailureRecorded = false;
 
@@ -306,6 +413,7 @@ async function executeLogicalGeminiCallAttempt(
             throw lastError;
           }
           localQuotaTracker.recordRetry(currentKey);
+          pendingInternalRetryCause = 'transient_service';
           currentKeyIdx = nextIdx;
           attemptsCount++;
           continue;
@@ -322,6 +430,7 @@ async function executeLogicalGeminiCallAttempt(
           throw lastError;
         }
         localQuotaTracker.recordRetry(currentKey);
+        pendingInternalRetryCause = 'transient_service';
         currentKeyIdx = nextIdx;
         attemptsCount++;
         continue;
@@ -329,20 +438,10 @@ async function executeLogicalGeminiCallAttempt(
 
       const data = await response.json();
       const candidate = data?.candidates?.[0];
-      const text = candidate?.content?.parts?.[0]?.text || '';
+      const text = extractCandidateText(candidate);
 
       if (!text || text.trim().length === 0) {
-        const finishReason = candidate?.finishReason || '';
-        const blockReason = data?.promptFeedback?.blockReason || '';
-        if (finishReason === 'SAFETY' || blockReason === 'SAFETY') {
-          throw new GeminiRequestError('Nội dung văn bản bị bộ lọc an toàn của AI từ chối.', {
-            code: 'CONTENT_BLOCKED',
-            category: 'CONTENT_BLOCKED',
-            status: 200,
-            isRetryable: false,
-          });
-        }
-        throw new Error('AI trả về phản hồi rỗng.');
+        throw classifyEmptyCandidate(candidate, data?.promptFeedback);
       }
 
       const latencyMs = Date.now() - callStartTime;
@@ -375,7 +474,12 @@ async function executeLogicalGeminiCallAttempt(
       const msg = getErrorMessage(err);
       if (
         errObj.code === 'CONTENT_BLOCKED' ||
+        errObj.code === 'RECITATION_BLOCKED' ||
+        errObj.code === 'OUTPUT_TRUNCATED' ||
+        errObj.code === 'CHAPTER_BUDGET_EXHAUSTED' ||
         errObj.category === 'CONTENT_BLOCKED' ||
+        errObj.category === 'OUTPUT_TRUNCATED' ||
+        errObj.category === 'BUDGET_EXHAUSTED' ||
         msg.includes('bộ lọc an toàn') ||
         msg.includes('SAFETY')
       ) {
@@ -387,6 +491,31 @@ async function executeLogicalGeminiCallAttempt(
               isRetryable: false,
               cause: err,
             });
+      }
+
+      if (errObj.code === 'EMPTY_RESPONSE' || errObj.category === 'EMPTY_RESPONSE') {
+        if (!attemptFailureRecorded) {
+          localQuotaTracker.recordFailure(currentKey, modelName, {
+            message: msg,
+          });
+          attemptFailureRecorded = true;
+        }
+        if (
+          emptyResponseRetries >= REQUEST_EFFICIENCY_CONFIG.EMPTY_RESPONSE_MAX_KEY_RETRIES ||
+          attemptsCount >= rawKeys.length - 1
+        ) {
+          throw err;
+        }
+        const nextIdx = findNextKey(rawKeys, currentKeyIdx, customLimits, keyHealthOptions);
+        if (nextIdx === -1) {
+          throw err;
+        }
+        emptyResponseRetries++;
+        pendingInternalRetryCause = 'empty_unknown';
+        localQuotaTracker.recordRetry(currentKey);
+        currentKeyIdx = nextIdx;
+        attemptsCount++;
+        continue;
       }
 
       if (
@@ -431,6 +560,7 @@ async function executeLogicalGeminiCallAttempt(
         throw lastError;
       }
       localQuotaTracker.recordRetry(currentKey);
+      pendingInternalRetryCause = 'transient_service';
       currentKeyIdx = nextIdx;
       attemptsCount++;
     }

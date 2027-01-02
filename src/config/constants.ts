@@ -39,6 +39,36 @@ export const RATE_LIMIT_RECOVERY_CONFIG = {
   DEFAULT_RESCUE_SPLIT_CONCURRENCY: 1,
 } as const;
 
+// --- CẤU HÌNH HIỆU QUẢ REQUEST & NGÂN SÁCH MỖI CHƯƠNG (FEATURE 185) ---
+export const REQUEST_EFFICIENCY_CONFIG = {
+  /** Số lượt xoay khóa tối đa khi gặp phản hồi STOP rỗng (tối đa 2 HTTP attempts thay vì xoay cả 8 khóa) */
+  EMPTY_RESPONSE_MAX_KEY_RETRIES: 1,
+  /** Ngân sách request HTTP mặc định cho mỗi chương (gồm dịch thô, chuốt văn, QA, sửa lỗi) */
+  DEFAULT_CHAPTER_REQUEST_BUDGET: 12,
+  /** Ngưỡng tối thiểu người dùng được đặt cho ngân sách request/chương */
+  MIN_CHAPTER_REQUEST_BUDGET: 4,
+  /** Ngưỡng tối đa người dùng được đặt cho ngân sách request/chương */
+  MAX_CHAPTER_REQUEST_BUDGET: 40,
+  /** Độ sâu chia nhỏ tối đa khi gặp CONTENT_BLOCKED (chặn cây 1 -> 2 -> 4 -> 8) */
+  CONTENT_BLOCKED_MAX_SPLIT_DEPTH: 1,
+  /** Ngưỡng tiền phân đoạn GĐ1 (token CN) cho model dòng flash-lite */
+  FLASH_LITE_RAW_PRESPLIT_TOKENS: 1350,
+  /** Ngưỡng tiền phân đoạn GĐ2 (token CN) cho model dòng flash-lite */
+  FLASH_LITE_POLISH_SOURCE_PRESPLIT_TOKENS: 1200,
+  /** Ngưỡng tiền phân đoạn GĐ2 (token VI) cho model dòng flash-lite */
+  FLASH_LITE_POLISH_RAW_PRESPLIT_TOKENS: 1500,
+  /** Ngưỡng tiền phân đoạn GĐ1 mặc định cho model tiêu chuẩn */
+  DEFAULT_RAW_PRESPLIT_TOKENS: 2000,
+  /** Ngưỡng tiền phân đoạn GĐ2 (token CN) mặc định cho model tiêu chuẩn */
+  DEFAULT_POLISH_SOURCE_PRESPLIT_TOKENS: 1500,
+  /** Ngưỡng tiền phân đoạn GĐ2 (token VI) mặc định cho model tiêu chuẩn */
+  DEFAULT_POLISH_RAW_PRESPLIT_TOKENS: 1800,
+  /** Giới hạn token đầu ra mặc định khi gọi Gemini API */
+  DEFAULT_MAX_OUTPUT_TOKENS: 8192,
+  /** Giới hạn token đầu ra mặc định cho model có thinking (tránh thought ăn hết ngân sách JSON) */
+  THINKING_MODEL_MAX_OUTPUT_TOKENS: 16384,
+} as const;
+
 // --- GIỚI HẠN XỬ LÝ TỪ ĐIỂN (GLOSSARY LIMITS) ---
 export const GLOSSARY_LIMITS = {
   /** Giới hạn ký tự gửi đến AI khi phân tích trích xuất thực thể/nhân vật từ văn bản truyện */

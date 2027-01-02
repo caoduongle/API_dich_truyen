@@ -34,6 +34,7 @@ import {
   ParagraphMergeReversion,
   PolishFidelityReport,
   PolishParagraphMergeResult,
+  TranslationFailureCause,
   TranslationOutcomeType,
 } from './types';
 import {
@@ -1175,6 +1176,7 @@ export interface ClassifiedTranslationOutcome {
   canSplitRetry: boolean;
   reason: string;
   isContentBlocked: boolean;
+  failureCause?: TranslationFailureCause;
 }
 
 /**
@@ -1193,6 +1195,28 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
 
   // 1. Kiểm tra GeminiRequestError có cấu trúc
   if (err instanceof GeminiRequestError) {
+    if (err.code === 'CHAPTER_BUDGET_EXHAUSTED' || err.category === 'BUDGET_EXHAUSTED') {
+      return {
+        type: 'TERMINAL',
+        isRetryable: false,
+        canSplitRetry: false,
+        reason: 'CHAPTER_BUDGET_EXHAUSTED',
+        isContentBlocked: false,
+        failureCause: 'empty_unknown',
+      };
+    }
+
+    if (err.code === 'RECITATION_BLOCKED') {
+      return {
+        type: 'TERMINAL',
+        isRetryable: false,
+        canSplitRetry: false,
+        reason: 'RECITATION_BLOCKED',
+        isContentBlocked: true,
+        failureCause: 'content_blocked',
+      };
+    }
+
     const isContentBlocked =
       err.category === 'CONTENT_BLOCKED' ||
       err.code === 'CONTENT_BLOCKED';
@@ -1201,9 +1225,32 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
       return {
         type: 'TERMINAL',
         isRetryable: false, // cấm xoay key và cấm retry cùng prompt
-        canSplitRetry: true, // chia nhỏ văn cảnh để cô lập câu bị chặn
+        canSplitRetry: true, // chia nhỏ văn cảnh tối đa 1 tầng để cô lập câu bị chặn
         reason: 'CONTENT_BLOCKED',
         isContentBlocked: true,
+        failureCause: 'content_blocked',
+      };
+    }
+
+    if (err.code === 'OUTPUT_TRUNCATED' || err.category === 'OUTPUT_TRUNCATED') {
+      return {
+        type: 'RETRYABLE',
+        isRetryable: true,
+        canSplitRetry: true,
+        reason: 'OUTPUT_TRUNCATED',
+        isContentBlocked: false,
+        failureCause: 'output_truncated',
+      };
+    }
+
+    if (err.code === 'EMPTY_RESPONSE' || err.category === 'EMPTY_RESPONSE') {
+      return {
+        type: 'RETRYABLE',
+        isRetryable: true,
+        canSplitRetry: true,
+        reason: 'EMPTY_RESPONSE',
+        isContentBlocked: false,
+        failureCause: 'empty_unknown',
       };
     }
 
@@ -1220,6 +1267,7 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
         canSplitRetry: false,
         reason: err.category || err.code,
         isContentBlocked: false,
+        ...(err.category === 'QUOTA_EXHAUSTED_RPD' ? { failureCause: 'transient_service' as const } : {}),
       };
     }
 
@@ -1234,6 +1282,7 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
         canSplitRetry: false,
         reason: err.category,
         isContentBlocked: false,
+        failureCause: 'transient_service',
       };
     }
   }
@@ -1271,6 +1320,29 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
         ? 'SERVICE_OVERLOAD'
         : 'RATE_LIMIT_RPM',
       isContentBlocked: false,
+      failureCause: 'transient_service',
+    };
+  }
+
+  if (msg.includes('CHAPTER_BUDGET_EXHAUSTED')) {
+    return {
+      type: 'TERMINAL',
+      isRetryable: false,
+      canSplitRetry: false,
+      reason: 'CHAPTER_BUDGET_EXHAUSTED',
+      isContentBlocked: false,
+      failureCause: 'empty_unknown',
+    };
+  }
+
+  if (msg.includes('RECITATION_BLOCKED') || lowerMsg.includes('recitation')) {
+    return {
+      type: 'TERMINAL',
+      isRetryable: false,
+      canSplitRetry: false,
+      reason: 'RECITATION_BLOCKED',
+      isContentBlocked: true,
+      failureCause: 'content_blocked',
     };
   }
 
@@ -1287,6 +1359,7 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
       canSplitRetry: true,
       reason: 'CONTENT_BLOCKED',
       isContentBlocked: true,
+      failureCause: 'content_blocked',
     };
   }
 
@@ -1301,6 +1374,7 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
       canSplitRetry: false,
       reason: 'SCHEMA_INVALID',
       isContentBlocked: false,
+      failureCause: 'malformed_format',
     };
   }
 
@@ -1308,6 +1382,8 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
   const isDomainValidationError =
     msg.includes('UNTRANSLATED_CHINESE_LEFTOVER') ||
     msg.includes('POLISH_TRUNCATION_DETECTED') ||
+    msg.includes('OUTPUT_TRUNCATED') ||
+    msg.includes('MAX_TOKENS') ||
     msg.includes('PARAGRAPH_STRUCTURE_DIVERGENCE') ||
     msg.includes('CHUNK_OVERWRITE_DETECTED') ||
     msg.includes('phản hồi rỗng') ||
@@ -1315,12 +1391,26 @@ export function classifyTranslationOutcome(err: unknown): ClassifiedTranslationO
     msg.includes('EMPTY_RESPONSE');
 
   if (isDomainValidationError) {
+    let failureCause: TranslationFailureCause = 'empty_unknown';
+    if (msg.includes('UNTRANSLATED_CHINESE_LEFTOVER')) failureCause = 'leftover_han';
+    else if (
+      msg.includes('POLISH_TRUNCATION_DETECTED') ||
+      msg.includes('OUTPUT_TRUNCATED') ||
+      msg.includes('MAX_TOKENS')
+    ) {
+      failureCause = 'output_truncated';
+    } else if (msg.includes('PARAGRAPH_STRUCTURE_DIVERGENCE')) {
+      failureCause = 'paragraph_mismatch';
+    } else if (msg.includes('CHUNK_OVERWRITE_DETECTED')) {
+      failureCause = 'chunk_overwrite';
+    }
     return {
       type: 'RETRYABLE',
       isRetryable: true,
       canSplitRetry: true,
       reason: msg,
       isContentBlocked: false,
+      failureCause,
     };
   }
 

@@ -45,7 +45,8 @@ import {
   detectSplitParagraphPairs,
   locateMissingSourceParagraphs,
 } from './paragraphAlignment';
-import { DirectQaCritiqueIssue } from './types';
+import { DirectQaCritiqueIssue, IChapterRequestBudget } from './types';
+import { isChapterBudgetExhaustedError } from './requestBudget';
 
 export interface TargetedParagraphRepairParams {
   sourceText: string;
@@ -62,6 +63,7 @@ export interface TargetedParagraphRepairParams {
   targetIssueIndices?: number[];
   chapterTitle?: string;
   onWaitStatus?: (info: GeminiWaitStatusInfo) => void;
+  requestBudget?: IChapterRequestBudget;
 }
 
 export interface TargetedParagraphRepairResult {
@@ -565,6 +567,9 @@ export async function repairChapterCriticalIssuesDirect(
       });
 
       try {
+        if (params.requestBudget && !params.requestBudget.canSpend(1)) {
+          break;
+        }
         const response = await callGeminiDirect({
           apiKeys,
           model,
@@ -577,6 +582,9 @@ export async function repairChapterCriticalIssuesDirect(
           enableProactivePacing: true,
           autoWaitForCooldown: true,
           ...(onWaitStatus ? { onWaitStatus } : {}),
+          ...(params.requestBudget
+            ? params.requestBudget.buildProviderHooks('repair', 'leftover_han')
+            : {}),
         });
 
         if (typeof response.successKeyIndex === 'number') {
@@ -757,6 +765,9 @@ export async function repairChapterCriticalIssuesDirect(
       });
 
       try {
+        if (params.requestBudget && !params.requestBudget.canSpend(1)) {
+          break;
+        }
         const response = await callGeminiDirect({
           apiKeys,
           model,
@@ -769,6 +780,9 @@ export async function repairChapterCriticalIssuesDirect(
           enableProactivePacing: true,
           autoWaitForCooldown: true,
           ...(onWaitStatus ? { onWaitStatus } : {}),
+          ...(params.requestBudget
+            ? params.requestBudget.buildProviderHooks('repair', 'paragraph_mismatch')
+            : {}),
         });
         if (typeof response.successKeyIndex === 'number') {
           currentKeyIndex = response.successKeyIndex;
@@ -890,6 +904,9 @@ export async function repairChapterCriticalIssuesDirect(
         });
 
         try {
+          if (params.requestBudget && !params.requestBudget.canSpend(1)) {
+            break;
+          }
           const response = await callGeminiDirect({
             apiKeys,
             model,
@@ -902,6 +919,9 @@ export async function repairChapterCriticalIssuesDirect(
             enableProactivePacing: true,
             autoWaitForCooldown: true,
             ...(onWaitStatus ? { onWaitStatus } : {}),
+            ...(params.requestBudget
+              ? params.requestBudget.buildProviderHooks('repair', 'paragraph_mismatch')
+              : {}),
           });
           if (typeof response.successKeyIndex === 'number') {
             currentKeyIndex = response.successKeyIndex;
@@ -1095,19 +1115,28 @@ export async function repairChapterCriticalIssuesDirect(
           description,
         });
         try {
-          const titleResponse = await callGeminiDirect({
-            apiKeys,
-            model,
-            prompt,
-            systemInstruction,
-            schema,
-            temperature: 0.2,
-            startKeyIndex: currentKeyIndex,
-            signal,
-            enableProactivePacing: true,
-            autoWaitForCooldown: true,
-            ...(onWaitStatus ? { onWaitStatus } : {}),
-          });
+          const titleResponse =
+            params.requestBudget && !params.requestBudget.canSpend(1)
+              ? null
+              : await callGeminiDirect({
+                  apiKeys,
+                  model,
+                  prompt,
+                  systemInstruction,
+                  schema,
+                  temperature: 0.2,
+                  startKeyIndex: currentKeyIndex,
+                  signal,
+                  enableProactivePacing: true,
+                  autoWaitForCooldown: true,
+                  ...(onWaitStatus ? { onWaitStatus } : {}),
+                  ...(params.requestBudget
+                    ? params.requestBudget.buildProviderHooks('repair', 'paragraph_mismatch')
+                    : {}),
+                });
+          if (!titleResponse) {
+            throw new Error('CHAPTER_BUDGET_EXHAUSTED');
+          }
           if (typeof titleResponse.successKeyIndex === 'number') {
             currentKeyIndex = titleResponse.successKeyIndex;
           }
@@ -1135,7 +1164,9 @@ export async function repairChapterCriticalIssuesDirect(
             resolvedTitle = reconciledCandidate;
           }
         } catch (titleErr: any) {
-          if (titleErr?.name === 'AbortError' || signal?.aborted || isQuotaExhaustedError(titleErr)) {
+          if (isChapterBudgetExhaustedError(titleErr)) {
+            // Cạn ngân sách: bỏ qua sửa tiêu đề tự động, giữ nguyên tiêu đề hiện có
+          } else if (titleErr?.name === 'AbortError' || signal?.aborted || isQuotaExhaustedError(titleErr)) {
             throw titleErr;
           }
         }

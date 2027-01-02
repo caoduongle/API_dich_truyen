@@ -198,3 +198,42 @@ export interface VerifyModelResponse {
   errorCode?: string;
   checkedAt: string;
 }
+
+/**
+ * Nhóm nguyên nhân phục hồi request (Feature 185) — đồng bộ với TranslationFailureCause
+ * Khai báo cục bộ trong types/quota.ts để giữ phụ thuộc một chiều, không tạo circular import.
+ */
+export type RecoveryFailureCause =
+  | 'output_truncated'
+  | 'content_blocked'
+  | 'transient_service'
+  | 'malformed_format'
+  | 'leftover_han'
+  | 'paragraph_mismatch'
+  | 'chunk_overwrite'
+  | 'empty_unknown';
+
+export interface ChapterRequestUsageRecord {
+  chapterId: string;
+  chapterTitle: string;
+  timestamp: number;
+  requestsUsed: number;
+  recoveryRequests: number;
+  recoveryByCause: Partial<Record<RecoveryFailureCause, number>>;
+  budgetExhausted: boolean;
+  usedSinoFallback: boolean;
+  dominantCause?: RecoveryFailureCause;
+}
+
+export interface DailyRequestEfficiencySnapshot {
+  day: string;
+  chaptersCompleted: number;
+  totalRequests: number;
+  avgRequestsPerChapter: number;
+  totalRecoveryRequests: number;
+  recoveryByCause: Record<RecoveryFailureCause, number>;
+  budgetExhaustedChapters: number;
+  sinoFallbackChapters: number;
+  topChapters: ChapterRequestUsageRecord[];
+  updatedAt: number;
+}

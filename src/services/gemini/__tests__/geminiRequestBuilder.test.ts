@@ -73,4 +73,28 @@ describe('geminiRequestBuilder', () => {
       expect(payload.safetySettings).toEqual(custom);
     });
   });
+
+  describe('Model-aware maxOutputTokens (Feature 185 US1)', () => {
+    it('sets 8192 for non-thinking Flash Lite, 16384 for thinking models, and 4096 for Gemma', () => {
+      expect(
+        buildPayload({ prompt: 'A', model: 'gemini-3.1-flash-lite' }).generationConfig
+          .maxOutputTokens
+      ).toBe(8192);
+      expect(
+        buildPayload({ prompt: 'A', model: 'gemini-2.5-flash' }).generationConfig
+          .maxOutputTokens
+      ).toBe(16384);
+      expect(
+        buildPayload({ prompt: 'A', model: 'gemma-4-31b-it' }).generationConfig
+          .maxOutputTokens
+      ).toBe(4096);
+    });
+
+    it('respects explicit caller maxOutputTokens override', () => {
+      expect(
+        buildPayload({ prompt: 'A', model: 'gemini-2.5-flash', maxOutputTokens: 2048 })
+          .generationConfig.maxOutputTokens
+      ).toBe(2048);
+    });
+  });
 });

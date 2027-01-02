@@ -3,7 +3,8 @@
  * Chuẩn hóa tên model, tạo endpoint URL và cấu trúc payload JSON theo quy cách Gemini API
  */
 
-import { DEFAULT_MODEL_ID } from '../../config/models';
+import { AVAILABLE_MODELS, DEFAULT_MODEL_ID } from '../../config/models';
+import { REQUEST_EFFICIENCY_CONFIG } from '../../config/constants';
 import {
   DirectGeminiRequestOptions,
   GeminiSafetySetting,
@@ -49,6 +50,25 @@ export function buildEndpointUrl(model: string): string {
   return `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(normalized)}:generateContent`;
 }
 
+export function resolveMaxOutputTokens(model?: string, override?: number): number {
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
+    return Math.floor(override);
+  }
+  const normalized = normalizeModelName(model);
+  const modelDef = AVAILABLE_MODELS.find((m) => m.id === normalized);
+  if (
+    modelDef?.outputTokenLimit &&
+    modelDef.outputTokenLimit > 0 &&
+    modelDef.outputTokenLimit < REQUEST_EFFICIENCY_CONFIG.DEFAULT_MAX_OUTPUT_TOKENS
+  ) {
+    return modelDef.outputTokenLimit;
+  }
+  if (modelDef?.capabilities?.thinking === true) {
+    return REQUEST_EFFICIENCY_CONFIG.THINKING_MODEL_MAX_OUTPUT_TOKENS;
+  }
+  return REQUEST_EFFICIENCY_CONFIG.DEFAULT_MAX_OUTPUT_TOKENS;
+}
+
 export function buildPayload(options: DirectGeminiRequestOptions & { schema?: Record<string, any> }): Record<string, any> {
   const payload: Record<string, any> = {
     contents: [
@@ -59,6 +79,7 @@ export function buildPayload(options: DirectGeminiRequestOptions & { schema?: Re
     ],
     generationConfig: {
       temperature: typeof options.temperature === 'number' ? options.temperature : 0.3,
+      maxOutputTokens: resolveMaxOutputTokens(options.model, options.maxOutputTokens),
     },
     safetySettings: Array.isArray(options.safetySettings) && options.safetySettings.length > 0
       ? options.safetySettings

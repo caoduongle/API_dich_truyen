@@ -8,7 +8,7 @@ import {
   OPENAI_COMPATIBLE_PRESETS,
   validateProviderBaseUrl,
 } from '../../config/aiProviders';
-import { AI_SERVICE_CONFIG, RATE_LIMIT_RECOVERY_CONFIG } from '../../config/constants';
+import { AI_SERVICE_CONFIG, RATE_LIMIT_RECOVERY_CONFIG, REQUEST_EFFICIENCY_CONFIG } from '../../config/constants';
 import { stripModelThinkingBlocks } from '../../lib/text';
 import type { OpenAICompatibleConfig, OpenAIResponseFormatTier } from '../../types/aiProvider';
 import type { ModelInfoItem } from '../../types/quota';
@@ -439,6 +439,17 @@ export async function callOpenAICompatible(
 
   // Nhánh chạy cục bộ không cần khóa API (keyless local Ollama / LM Studio)
   if (isLocal && rawApiKeys.length === 0) {
+    if (options.canAttemptProviderCall && !options.canAttemptProviderCall()) {
+      throw new GeminiRequestError(
+        'CHAPTER_BUDGET_EXHAUSTED: Đạt trần ngân sách request của chương.',
+        {
+          code: 'CHAPTER_BUDGET_EXHAUSTED',
+          category: 'BUDGET_EXHAUSTED',
+          isRetryable: false,
+        }
+      );
+    }
+    options.onProviderAttempt?.({ keyIndex: 0, model: resolvedModel, attemptNumber: 1 });
     return executeSingleOpenAIRequest({
       endpointUrl,
       normalizedUrl,
@@ -558,8 +569,28 @@ async function executeSingleOpenAIRequest(params: {
   const { endpointUrl, normalizedUrl, model, options, apiKey, keyIndex, isLocal, secrets } = params;
   const timeoutMs = params.attemptTimeoutMs ?? options.timeoutMs ?? 60_000;
   let currentTier: OpenAIResponseFormatTier = params.initialTier;
+  let tierDowngradeAttempt = 0;
 
   while (true) {
+    if (tierDowngradeAttempt > 0) {
+      if (options.canAttemptProviderCall && !options.canAttemptProviderCall()) {
+        throw new GeminiRequestError(
+          'CHAPTER_BUDGET_EXHAUSTED: Đạt trần ngân sách request của chương.',
+          {
+            code: 'CHAPTER_BUDGET_EXHAUSTED',
+            category: 'BUDGET_EXHAUSTED',
+            isRetryable: false,
+          }
+        );
+      }
+      options.onProviderAttempt?.({
+        keyIndex,
+        model,
+        attemptNumber: tierDowngradeAttempt + 1,
+        internalRetryCause: 'malformed_format',
+      });
+    }
+
     const body = buildOpenAIRequestBody(model, options, currentTier);
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -597,6 +628,7 @@ async function executeSingleOpenAIRequest(params: {
         if (nextTier) {
           sessionFormatTierCache.set(getTierCacheKey(normalizedUrl, model), nextTier);
           currentTier = nextTier;
+          tierDowngradeAttempt++;
           continue;
         }
       }
@@ -617,9 +649,35 @@ async function executeSingleOpenAIRequest(params: {
     }
 
     const data = await response.json();
+    const choice = data?.choices?.[0];
     const cleanText = extractOpenAIContentText(data);
     if (!cleanText || cleanText.trim().length === 0) {
-      throw new Error('Mô hình OpenAI-compatible trả về phản hồi rỗng.');
+      const finishReason = String(choice?.finish_reason || '').toLowerCase();
+      if (finishReason === 'length') {
+        throw new GeminiRequestError(
+          'Phản hồi OpenAI-compatible bị cắt ngang do chạm giới hạn độ dài đầu ra (length).',
+          {
+            code: 'OUTPUT_TRUNCATED',
+            category: 'OUTPUT_TRUNCATED',
+            status: 200,
+            isRetryable: false,
+          }
+        );
+      }
+      if (finishReason === 'content_filter') {
+        throw new GeminiRequestError('Nội dung văn bản bị bộ lọc an toàn của AI từ chối.', {
+          code: 'CONTENT_BLOCKED',
+          category: 'CONTENT_BLOCKED',
+          status: 200,
+          isRetryable: false,
+        });
+      }
+      throw new GeminiRequestError('Mô hình OpenAI-compatible trả về phản hồi rỗng.', {
+        code: 'EMPTY_RESPONSE',
+        category: 'EMPTY_RESPONSE',
+        status: 200,
+        isRetryable: true,
+      });
     }
 
     return {
@@ -661,6 +719,9 @@ async function attemptOpenAIWithKeyPool(params: {
   const logicalStartTime = Date.now();
   const overallDeadlineMs = options.timeoutMs ?? 60_000;
   let lastError: Error | null = null;
+  let emptyResponseRetries = 0;
+  let httpAttemptSeq = 0;
+  let pendingInternalRetryCause: 'transient_service' | 'empty_unknown' | undefined = undefined;
 
   while (attemptsCount < scheduledNsKeys.length) {
     const elapsedMs = Date.now() - logicalStartTime;
@@ -694,6 +755,27 @@ async function attemptOpenAIWithKeyPool(params: {
     const effectiveTier = options.schema
       ? sessionFormatTierCache.get(getTierCacheKey(normalizedUrl, model)) ?? initialTier
       : 'prompt_only';
+
+    if (options.canAttemptProviderCall && !options.canAttemptProviderCall()) {
+      throw new GeminiRequestError(
+        'CHAPTER_BUDGET_EXHAUSTED: Đạt trần ngân sách request của chương.',
+        {
+          code: 'CHAPTER_BUDGET_EXHAUSTED',
+          category: 'BUDGET_EXHAUSTED',
+          isRetryable: false,
+        }
+      );
+    }
+
+    httpAttemptSeq++;
+    const attemptRetryCause = pendingInternalRetryCause;
+    pendingInternalRetryCause = undefined;
+    options.onProviderAttempt?.({
+      keyIndex: currentKeyIdx,
+      model,
+      attemptNumber: httpAttemptSeq,
+      ...(attemptRetryCause ? { internalRetryCause: attemptRetryCause } : {}),
+    });
 
     localQuotaTracker.recordProviderAttempt(nsKey, keyHealthOptions.model || model, callStartTime);
 
@@ -733,8 +815,42 @@ async function attemptOpenAIWithKeyPool(params: {
       if (errObj.name === 'AbortError') {
         throw err;
       }
-      if (errObj.code === 'RESOURCE_NOT_FOUND' || errObj.code === 'BAD_REQUEST' || errObj.status === 404 || errObj.status === 400) {
+      if (
+        errObj.code === 'RESOURCE_NOT_FOUND' ||
+        errObj.code === 'BAD_REQUEST' ||
+        errObj.code === 'CONTENT_BLOCKED' ||
+        errObj.code === 'RECITATION_BLOCKED' ||
+        errObj.code === 'OUTPUT_TRUNCATED' ||
+        errObj.code === 'CHAPTER_BUDGET_EXHAUSTED' ||
+        errObj.category === 'CONTENT_BLOCKED' ||
+        errObj.category === 'OUTPUT_TRUNCATED' ||
+        errObj.category === 'BUDGET_EXHAUSTED' ||
+        errObj.status === 404 ||
+        errObj.status === 400
+      ) {
         throw err;
+      }
+
+      if (errObj.code === 'EMPTY_RESPONSE' || errObj.category === 'EMPTY_RESPONSE') {
+        localQuotaTracker.recordFailure(nsKey, keyHealthOptions.model || model, {
+          message: redactSecretFromMessage(errObj.message || '', rawSecrets),
+        });
+        if (
+          emptyResponseRetries >= REQUEST_EFFICIENCY_CONFIG.EMPTY_RESPONSE_MAX_KEY_RETRIES ||
+          attemptsCount >= scheduledNsKeys.length - 1
+        ) {
+          throw err;
+        }
+        const nextIdx = findNextKey(scheduledNsKeys, currentKeyIdx, customLimits, keyHealthOptions);
+        if (nextIdx === -1) {
+          throw err;
+        }
+        emptyResponseRetries++;
+        pendingInternalRetryCause = 'empty_unknown';
+        localQuotaTracker.recordRetry(nsKey);
+        currentKeyIdx = nextIdx;
+        attemptsCount++;
+        continue;
       }
 
       const isRateLimit = errObj.category === 'RATE_LIMIT_RPM' || errObj.category === 'QUOTA_EXHAUSTED_RPD' || errObj.status === 429;
@@ -761,6 +877,7 @@ async function attemptOpenAIWithKeyPool(params: {
       }
 
       localQuotaTracker.recordRetry(nsKey);
+      pendingInternalRetryCause = 'transient_service';
       currentKeyIdx = nextIdx;
       attemptsCount++;
     }

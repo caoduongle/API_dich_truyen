@@ -26,18 +26,23 @@ import {
   buildFallbackVietnameseTitle,
   ensureChapterNumberMatchesSource,
 } from '../../lib/chapterTitle';
-import { substituteGlossaryTermsSafely } from '../../lib/glossaryMatch';
+import { patchLeftoverGlossaryTerms, substituteGlossaryTermsSafely } from '../../lib/glossaryMatch';
 import { GlossaryItem } from '../../types';
 import {
   DirectRawTranslationParams,
   DirectRawTranslationResult,
+  TranslationFailureCause,
 } from './types';
 import {
   classifyTranslationOutcome,
   createLinkedAbortScope,
   isNonSplittableInfrastructureError,
 } from './translationValidation';
-import { RATE_LIMIT_RECOVERY_CONFIG } from '../../config/constants';
+import { RATE_LIMIT_RECOVERY_CONFIG, REQUEST_EFFICIENCY_CONFIG } from '../../config/constants';
+import {
+  getSafePreSplitTokenThreshold,
+  isChapterBudgetExhaustedError,
+} from './requestBudget';
 import {
   normalizeTranslatedPunctuation,
   realignParagraphStructure,
@@ -163,21 +168,29 @@ async function reconcileAndVerifyMergedRawChunks(options: {
 
     for (const slotIdx of candidates) {
       if (callsUsed >= 2 || params.signal?.aborted) break;
+      if (params.requestBudget && !params.requestBudget.canSpend(1)) {
+        partialFlag = true;
+        break;
+      }
       const remMs = getRemainingDeadlineMs();
       if (typeof remMs === 'number' && remMs <= 150) break;
 
       callsUsed++;
       try {
-        const retryRes = await callRawDirectCore({
-          ...params,
-          text: chunks[slotIdx],
-          rawSourceText: rawChunkSlices[slotIdx],
-          glossary: [...(params.glossary || [])],
-          startKeyIndex: keyIdx,
-          isRetry: true,
-          continuity: undefined,
-          cumulativeTimeoutMs: remMs,
-        });
+        const retryRes = await callRawDirectCore(
+          {
+            ...params,
+            text: chunks[slotIdx],
+            rawSourceText: rawChunkSlices[slotIdx],
+            glossary: [...(params.glossary || [])],
+            startKeyIndex: keyIdx,
+            isRetry: true,
+            surgicalAttempted: true,
+            continuity: undefined,
+            cumulativeTimeoutMs: remMs,
+          },
+          'chunk_overwrite'
+        );
         const candidateChunks = [...resolvedChunks];
         candidateChunks[slotIdx] = retryRes.rawTranslation;
         const nextCheck = detectCrossChunkOverwrite({
@@ -194,6 +207,10 @@ async function reconcileAndVerifyMergedRawChunks(options: {
           check = nextCheck;
         }
       } catch (retryErr: unknown) {
+        if (isChapterBudgetExhaustedError(retryErr)) {
+          partialFlag = true;
+          break;
+        }
         if (isNonSplittableInfrastructureError(retryErr)) {
           throw retryErr;
         }
@@ -211,6 +228,7 @@ async function reconcileAndVerifyMergedRawChunks(options: {
       const remMs = getRemainingDeadlineMs();
       const subChunks = splitTextAdaptively(chunks[targetSlot], 2);
       const canSplitSlot =
+        (!params.requestBudget || params.requestBudget.canSpend(1)) &&
         retryDepth < effectiveMaxDepth &&
         subChunks.length > 1 &&
         (remMs === undefined || remMs > 200);
@@ -244,7 +262,8 @@ async function reconcileAndVerifyMergedRawChunks(options: {
                   concurrencyLimit: RATE_LIMIT_RECOVERY_CONFIG.DEFAULT_RESCUE_SPLIT_CONCURRENCY,
                 },
                 retryDepth + 1,
-                true
+                true,
+                'chunk_overwrite'
               );
             }
           );
@@ -275,10 +294,13 @@ async function reconcileAndVerifyMergedRawChunks(options: {
             check = nextCheck;
           }
         } catch (deepErr: unknown) {
-          if (isNonSplittableInfrastructureError(deepErr)) {
+          if (isChapterBudgetExhaustedError(deepErr)) {
+            partialFlag = true;
+          } else if (isNonSplittableInfrastructureError(deepErr)) {
             throw deepErr;
+          } else {
+            partialFlag = true;
           }
-          partialFlag = true;
         }
       }
 
@@ -371,7 +393,8 @@ export function fallbackSinoVietnameseLine(
  * Gọi Gemini API đơn lẻ cho 1 khối văn bản dịch thô
  */
 export async function callRawDirectCore(
-  params: DirectRawTranslationParams
+  params: DirectRawTranslationParams,
+  callerRecoveryCause?: TranslationFailureCause
 ): Promise<DirectRawTranslationResult> {
   const {
     text,
@@ -461,6 +484,9 @@ export async function callRawDirectCore(
     enableProactivePacing: true,
     autoWaitForCooldown: true,
     ...(params.onWaitStatus ? { onWaitStatus: params.onWaitStatus } : {}),
+    ...(params.requestBudget
+      ? params.requestBudget.buildProviderHooks('raw', callerRecoveryCause)
+      : {}),
   });
 
   const parseResult = parseGeminiStructuredResponseWithState<RawTranslationResponse>(response.text, {
@@ -517,7 +543,7 @@ export async function callRawDirectCore(
     if (
       anchorParsed.missingIndices.length >= 1 &&
       anchorParsed.missingIndices.length <= 3 &&
-      !isRetry &&
+      !params.surgicalAttempted &&
       shouldUseAnchors
     ) {
       throw new SurgicalRawRecoveryError(
@@ -553,11 +579,23 @@ export async function callRawDirectCore(
   finalRawTranslation = normalizeTranslatedPunctuation(finalRawTranslation);
   finalRawTranslation = realignParagraphStructure(text, finalRawTranslation);
 
+  // Feature 185 (FR-008): Vá trực tiếp chữ Hán còn sót khớp 100% mục trong từ điển (0 request) trước kiểm định
+  if (countChineseCharacters(finalRawTranslation) > 0 && Array.isArray(glossary) && glossary.length > 0) {
+    const patchRes = patchLeftoverGlossaryTerms(finalRawTranslation, glossary);
+    if (patchRes.patchedCount > 0) {
+      finalRawTranslation = patchRes.patchedText;
+    }
+  }
+
   try {
     validateTranslationOutput(finalRawTranslation);
   } catch (valErr: any) {
     const errMsg = valErr?.message || '';
-    if (!isRetry && errMsg.includes('UNTRANSLATED_CHINESE_LEFTOVER') && sourceEncoding.expectedCount >= 4) {
+    if (
+      !params.surgicalAttempted &&
+      errMsg.includes('UNTRANSLATED_CHINESE_LEFTOVER') &&
+      sourceEncoding.expectedCount >= 4
+    ) {
       const draftParas = splitParagraphsPreservingOrder(finalRawTranslation);
       if (draftParas.length === sourceEncoding.expectedCount) {
         const defectiveIndices: number[] = [];
@@ -648,7 +686,7 @@ export async function callRawDirectCore(
 
     const draftParas = splitParagraphsPreservingOrder(finalRawTranslation);
     if (
-      !isRetry &&
+      !params.surgicalAttempted &&
       sourceEncoding.expectedCount >= 3 &&
       draftParas.length === sourceEncoding.expectedCount &&
       dupIndices.length >= 1 &&
@@ -689,7 +727,8 @@ export async function callRawDirectCore(
 export async function rawWithContentSplitDirect(
   params: DirectRawTranslationParams,
   retryDepth = 0,
-  isPreSplit = false
+  isPreSplit = false,
+  recoveryCause?: TranslationFailureCause
 ): Promise<DirectRawTranslationResult> {
   const { text, apiKeys, startKeyIndex = 0, onSplitRetry } = params;
 
@@ -713,7 +752,9 @@ export async function rawWithContentSplitDirect(
   };
   const getActiveElapsedMs = () => Math.max(0, Date.now() - callStartTime - accumulatedWaitMs);
 
-  if (retryDepth === 0 && !isPreSplit && estimateTokenCount(text) > 2000) {
+  const preSplitThreshold = getSafePreSplitTokenThreshold(params.model, 'raw').source;
+  const canPreSplitByBudget = !params.requestBudget || params.requestBudget.canSpend(2);
+  if (retryDepth === 0 && !isPreSplit && canPreSplitByBudget && estimateTokenCount(text) > preSplitThreshold) {
     const chunks = splitTextAdaptively(text, 2);
     if (chunks.length > 1) {
       assertSourceSplitCoverage(text, chunks, 'raw-pre-split');
@@ -790,6 +831,8 @@ export async function rawWithContentSplitDirect(
       const translatedChunks = results.map((r) => r.rawTranslation);
       const discoveredEntitiesAll = results.flatMap((r) => r.discoveredEntities || []);
       const anyPartial = results.some((r) => r.isPartial);
+      const anyBudgetExhausted =
+        results.some((r) => r.budgetExhausted) || Boolean(params.requestBudget?.isExhausted());
       const lastSuccessKey = results.findLast((r) => !r.isPartial)?.successKeyIndex ?? results[results.length - 1].successKeyIndex;
 
       const preSplitMaxDepth = Math.min(4, Math.max(1, params.maxDepth ?? 3));
@@ -824,13 +867,39 @@ export async function rawWithContentSplitDirect(
         discoveredEntities: [...discoveredEntitiesAll, ...reconciled.discoveredEntities],
         successKeyIndex: reconciled.lastSuccessKey,
         isPartial: reconciled.isPartial,
+        ...(anyBudgetExhausted ? { budgetExhausted: true } : {}),
         telemetry: accumulatedTelemetry,
       };
     }
   }
 
+  // Feature 185: Chặn gửi lại nội dung y hệt đã bị CONTENT_BLOCKED / RECITATION_BLOCKED hoặc khi cạn ngân sách
+  if (
+    params.requestBudget?.hasRejectedContent(text) ||
+    (params.requestBudget && !params.requestBudget.canSpend(1))
+  ) {
+    const isBudgetOut = Boolean(params.requestBudget?.isExhausted());
+    const rescuedText = fallbackSinoVietnameseLine(text, params.glossary);
+    const guardTelemetry = recordSplitEvent(createEmptyTelemetry(), {
+      isFallback: true,
+      failedKey: isBudgetOut ? `raw-budget-${retryDepth}` : `raw-rejected-dup-${retryDepth}`,
+    });
+    guardTelemetry.executionDurationMs = Date.now() - callStartTime;
+    return {
+      rawTranslation: ensureChapterNumberMatchesSource(
+        params.rawSourceText || text,
+        separateChapterTitleAndBody(rescuedText.trim())
+      ),
+      discoveredEntities: [],
+      successKeyIndex: startKeyIndex,
+      isPartial: true,
+      ...(isBudgetOut ? { budgetExhausted: true } : {}),
+      telemetry: guardTelemetry,
+    };
+  }
+
   try {
-    const coreResult = await callRawDirectCore(paramsWithWaitTracking);
+    const coreResult = await callRawDirectCore(paramsWithWaitTracking, recoveryCause);
     return {
       ...coreResult,
       isPartial: false,
@@ -840,8 +909,34 @@ export async function rawWithContentSplitDirect(
       },
     };
   } catch (error: any) {
-    // Sửa phẫu thuật cục bộ ở retryDepth === 0 nếu chỉ thiếu 1–3 đoạn neo hoặc sót chữ Hán ở 1–4 đoạn đơn lẻ
-    if (retryDepth === 0 && error instanceof SurgicalRawRecoveryError && !params.signal?.aborted) {
+    // Feature 185 (FR-006): Không bao giờ làm sập chương hoặc mất các nhánh sạch khi cạn ngân sách
+    if (isChapterBudgetExhaustedError(error)) {
+      const rescuedText = fallbackSinoVietnameseLine(text, params.glossary);
+      const budgetTelemetry = recordSplitEvent(createEmptyTelemetry(), {
+        isFallback: true,
+        failedKey: `raw-budget-caught-${retryDepth}`,
+      });
+      budgetTelemetry.executionDurationMs = Date.now() - callStartTime;
+      return {
+        rawTranslation: ensureChapterNumberMatchesSource(
+          params.rawSourceText || text,
+          separateChapterTitleAndBody(rescuedText.trim())
+        ),
+        discoveredEntities: [],
+        successKeyIndex: startKeyIndex,
+        isPartial: true,
+        budgetExhausted: true,
+        telemetry: budgetTelemetry,
+      };
+    }
+
+    // Sửa phẫu thuật cục bộ theo lô (1 request duy nhất cho 1–4 đoạn lỗi) ở MỌI retryDepth (Feature 185 US3)
+    if (
+      !params.surgicalAttempted &&
+      error instanceof SurgicalRawRecoveryError &&
+      !params.signal?.aborted &&
+      (!params.requestBudget || params.requestBudget.canSpend(1))
+    ) {
       const remainingAtStart = typeof params.cumulativeTimeoutMs === 'number'
         ? params.cumulativeTimeoutMs - getActiveElapsedMs()
         : undefined;
@@ -855,46 +950,88 @@ export async function rawWithContentSplitDirect(
           let lastKey = error.successKeyIndex;
           let allRepairedCleanly = true;
 
-          for (const idx of error.repairIndices) {
-            if (params.signal?.aborted) {
-              const abortErr = new Error('Quá trình dịch đã bị hủy bởi người dùng.');
-              abortErr.name = 'AbortError';
-              throw abortErr;
-            }
-            const remMs = typeof params.cumulativeTimeoutMs === 'number'
-              ? params.cumulativeTimeoutMs - getActiveElapsedMs()
-              : undefined;
-            if (typeof remMs === 'number' && remMs <= 100) {
-              allRepairedCleanly = false;
-              break;
-            }
+          const surgicalCause: TranslationFailureCause =
+            error.kind === 'leftover_han'
+              ? 'leftover_han'
+              : error.kind === 'duplicate_block'
+              ? 'chunk_overwrite'
+              : 'paragraph_mismatch';
+
+          if (error.repairIndices.length === 1) {
+            const idx = error.repairIndices[0];
             const targetSrcPara = error.sourceParagraphs[idx] || '';
             const matchingRawPara =
               rawSrcParagraphs.length === error.sourceParagraphs.length
                 ? rawSrcParagraphs[idx]
                 : undefined;
 
-            const subRes = await callRawDirectCore({
-              ...paramsWithWaitTracking,
-              text: targetSrcPara,
-              rawSourceText: matchingRawPara,
-              glossary: [...(paramsWithWaitTracking.glossary || [])],
-              startKeyIndex: lastKey,
-              isRetry: true,
-              useParagraphAnchors: false,
-              continuity: undefined,
-            });
+            const subRes = await callRawDirectCore(
+              {
+                ...paramsWithWaitTracking,
+                text: targetSrcPara,
+                rawSourceText: matchingRawPara,
+                glossary: [...(paramsWithWaitTracking.glossary || [])],
+                startKeyIndex: lastKey,
+                isRetry: true,
+                surgicalAttempted: true,
+                useParagraphAnchors: false,
+                continuity: undefined,
+              },
+              surgicalCause
+            );
             const repairedText = stripParagraphAnchors(subRes.rawTranslation)
               .replace(/\n+/g, ' ')
               .trim();
             if (!repairedText) {
               allRepairedCleanly = false;
-              break;
+            } else {
+              repairedSlots[idx] = repairedText;
+              lastKey = subRes.successKeyIndex;
+              if (subRes.discoveredEntities?.length) {
+                surgicalEntities.push(...subRes.discoveredEntities);
+              }
             }
-            repairedSlots[idx] = repairedText;
-            lastKey = subRes.successKeyIndex;
-            if (subRes.discoveredEntities?.length) {
-              surgicalEntities.push(...subRes.discoveredEntities);
+          } else if (error.repairIndices.length >= 2) {
+            const batchSource = error.repairIndices
+              .map((idx) => error.sourceParagraphs[idx] || '')
+              .join('\n\n');
+            const batchRawSource =
+              rawSrcParagraphs.length === error.sourceParagraphs.length
+                ? error.repairIndices.map((idx) => rawSrcParagraphs[idx]).join('\n\n')
+                : undefined;
+
+            const subRes = await callRawDirectCore(
+              {
+                ...paramsWithWaitTracking,
+                text: batchSource,
+                rawSourceText: batchRawSource,
+                glossary: [...(paramsWithWaitTracking.glossary || [])],
+                startKeyIndex: lastKey,
+                isRetry: true,
+                surgicalAttempted: true,
+                useParagraphAnchors: true,
+                continuity: undefined,
+              },
+              surgicalCause
+            );
+            const batchParagraphs = splitParagraphsPreservingOrder(
+              stripParagraphAnchors(subRes.rawTranslation)
+            );
+            if (batchParagraphs.length !== error.repairIndices.length) {
+              allRepairedCleanly = false;
+            } else {
+              error.repairIndices.forEach((origIdx, pos) => {
+                const cleanPara = (batchParagraphs[pos] || '').replace(/\n+/g, ' ').trim();
+                if (!cleanPara) {
+                  allRepairedCleanly = false;
+                } else {
+                  repairedSlots[origIdx] = cleanPara;
+                }
+              });
+              lastKey = subRes.successKeyIndex;
+              if (subRes.discoveredEntities?.length) {
+                surgicalEntities.push(...subRes.discoveredEntities);
+              }
             }
           }
 
@@ -909,8 +1046,24 @@ export async function rawWithContentSplitDirect(
               );
               stitched = normalizeTranslatedPunctuation(stitched);
               stitched = realignParagraphStructure(text, stitched);
+              if (countChineseCharacters(stitched) > 0 && Array.isArray(params.glossary) && params.glossary.length > 0) {
+                const patchRes = patchLeftoverGlossaryTerms(stitched, params.glossary);
+                if (patchRes.patchedCount > 0) {
+                  stitched = patchRes.patchedText;
+                }
+              }
               validateTranslationOutput(stitched);
               validateStrictStructureParity(text, stitched);
+              const postStitchDups = detectCrossBlockDuplicationInMergedText(
+                text,
+                stitched,
+                params.glossary
+              );
+              if (postStitchDups.length > 0) {
+                throw new Error(
+                  `CHUNK_OVERWRITE_DETECTED: Còn ${postStitchDups.length} cặp đoạn trùng lặp sau khi vá phẫu thuật.`
+                );
+              }
               return {
                 rawTranslation: stitched,
                 discoveredEntities: surgicalEntities,
@@ -924,6 +1077,23 @@ export async function rawWithContentSplitDirect(
             }
           }
         } catch (surgicalErr: any) {
+          if (isChapterBudgetExhaustedError(surgicalErr)) {
+            const rescuedText = fallbackSinoVietnameseLine(text, params.glossary);
+            return {
+              rawTranslation: ensureChapterNumberMatchesSource(
+                params.rawSourceText || text,
+                separateChapterTitleAndBody(rescuedText.trim())
+              ),
+              discoveredEntities: [],
+              successKeyIndex: startKeyIndex,
+              isPartial: true,
+              budgetExhausted: true,
+              telemetry: recordSplitEvent(createEmptyTelemetry(), {
+                isFallback: true,
+                failedKey: `raw-surgical-budget-${retryDepth}`,
+              }),
+            };
+          }
           if (isNonSplittableInfrastructureError(surgicalErr)) {
             throw surgicalErr;
           }
@@ -933,6 +1103,44 @@ export async function rawWithContentSplitDirect(
     }
 
     const outcome = classifyTranslationOutcome(error);
+    if (outcome.isContentBlocked) {
+      params.requestBudget?.markContentRejected(text);
+    }
+    if (
+      outcome.reason === 'RECITATION_BLOCKED' ||
+      (outcome.isContentBlocked &&
+        retryDepth >= REQUEST_EFFICIENCY_CONFIG.CONTENT_BLOCKED_MAX_SPLIT_DEPTH) ||
+      (params.requestBudget && !params.requestBudget.canSpend(1))
+    ) {
+      const isBudgetOut = Boolean(params.requestBudget?.isExhausted());
+      onSplitRetry?.({
+        stage: 'raw',
+        depth: retryDepth,
+        partsCount: 1,
+        reason: isBudgetOut
+          ? 'CHAPTER_BUDGET_EXHAUSTED'
+          : outcome.reason === 'RECITATION_BLOCKED'
+          ? 'RECITATION_BLOCKED'
+          : 'CONTENT_BLOCKED_FALLBACK_RESCUE',
+        tier: 'sino-fallback',
+      });
+      const rescuedText = fallbackSinoVietnameseLine(text, params.glossary);
+      return {
+        rawTranslation: ensureChapterNumberMatchesSource(
+          params.rawSourceText || text,
+          separateChapterTitleAndBody(rescuedText.trim())
+        ),
+        discoveredEntities: [],
+        successKeyIndex: startKeyIndex,
+        isPartial: true,
+        ...(isBudgetOut ? { budgetExhausted: true } : {}),
+        telemetry: recordSplitEvent(createEmptyTelemetry(), {
+          isFallback: true,
+          failedKey: `raw-capped-${retryDepth}`,
+        }),
+      };
+    }
+
     if (!outcome.canSplitRetry || params.signal?.aborted || isNonSplittableInfrastructureError(error)) {
       throw error;
     }
@@ -1017,7 +1225,8 @@ export async function rawWithContentSplitDirect(
                     continuity: undefined,
                   },
                   retryDepth + 1,
-                  true
+                  true,
+                  outcome.failureCause
                 );
               } catch (branchErr: unknown) {
                 if (
@@ -1041,6 +1250,8 @@ export async function rawWithContentSplitDirect(
         const translatedChunks = results.map((r) => r.rawTranslation);
         const discoveredEntitiesAll = results.flatMap((r) => r.discoveredEntities || []);
         const anyPartial = results.some((r) => r.isPartial);
+        const anyBudgetExhausted =
+          results.some((r) => r.budgetExhausted) || Boolean(params.requestBudget?.isExhausted());
         const lastSuccessKey = results.findLast((r) => !r.isPartial)?.successKeyIndex ?? results[results.length - 1].successKeyIndex;
 
         const reconciled = await reconcileAndVerifyMergedRawChunks({
@@ -1076,6 +1287,7 @@ export async function rawWithContentSplitDirect(
           discoveredEntities: [...discoveredEntitiesAll, ...reconciled.discoveredEntities],
           successKeyIndex: reconciled.lastSuccessKey,
           isPartial: reconciled.isPartial,
+          ...(anyBudgetExhausted ? { budgetExhausted: true } : {}),
           telemetry: accumulatedTelemetry,
         };
       }

@@ -43,6 +43,10 @@ import {
   GroupQuotaCard,
 } from './quota-panel/GroupQuotaCard';
 
+import {
+  RequestEfficiencyCard,
+} from './quota-panel/RequestEfficiencyCard';
+
 export type { CustomLimit, CountdownBadgeProps };
 export { CountdownBadge, DEFAULT_CUSTOM_LIMIT, CustomLimitsPanel, KeyCardItem, GroupQuotaCard, formatClientMaskedKey };
 
@@ -181,18 +185,21 @@ export function QuotaPanel({
 
   if (cleanKeys.length === 0) {
     return (
-      <EmptyState
-        icon={<Seal character="限" tone="polish" size="md" />}
-        title="Chưa có API key nào"
-        description="Hãy thêm ít nhất một Gemini API Key trong tab Cấu hình để xem báo cáo hạn mức và thống kê số lượng request."
-        action={
-          onSwitchToConfigTab ? (
-            <Button variant="primary" size="sm" onClick={onSwitchToConfigTab}>
-              Đến tab Cấu hình
-            </Button>
-          ) : undefined
-        }
-      />
+      <div className="space-y-4">
+        <EmptyState
+          icon={<Seal character="限" tone="polish" size="md" />}
+          title="Chưa có API key nào"
+          description="Hãy thêm ít nhất một Gemini API Key trong tab Cấu hình để xem báo cáo hạn mức và thống kê số lượng request."
+          action={
+            onSwitchToConfigTab ? (
+              <Button variant="primary" size="sm" onClick={onSwitchToConfigTab}>
+                Đến tab Cấu hình
+              </Button>
+            ) : undefined
+          }
+        />
+        <RequestEfficiencyCard />
+      </div>
     );
   }
 
@@ -389,6 +396,9 @@ export function QuotaPanel({
           </div>
         </div>
       </div>
+
+      {/* Feature 185: Daily Request Efficiency & Per-Chapter Budget */}
+      <RequestEfficiencyCard />
 
       {/* Global Limit Settings Panel */}
       {showLimitSettings && (

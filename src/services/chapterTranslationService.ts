@@ -36,8 +36,11 @@ import { ContinuityContext, DiscoveredEntity, DirectQaCritiqueIssue } from './tr
 import {
   buildChapterReviewEntry,
   classifyChapterDefect,
+  createChapterRequestBudget,
   evaluateFinalPartialFallback,
 } from './translation/index';
+import { getStoredChapterRequestBudget } from '../utils/requestBudgetStorage';
+import { requestEfficiencyTracker } from './requestEfficiencyTracker';
 import type { GeminiWaitStatusInfo } from './gemini/types';
 
 export { buildChapterContinuityContext, resolvePreviousChapterId };
@@ -55,6 +58,15 @@ export function formatRescueReasonLabel(
   }
   if (r.includes('PARAGRAPH_STRUCTURE_DIVERGENCE')) return 'Lệch cấu trúc đoạn 1-1';
   if (r.includes('POLISH_TRUNCATION_DETECTED')) return 'Bản chuốt văn bị cắt cụt';
+  if (r.includes('OUTPUT_TRUNCATED') || r.includes('MAX_TOKENS')) {
+    return 'Phản hồi bị cắt ngang do giới hạn độ dài (MAX_TOKENS)';
+  }
+  if (r.includes('RECITATION_BLOCKED') || r.toLowerCase().includes('recitation')) {
+    return 'Từ chối do trùng lặp trích dẫn (RECITATION)';
+  }
+  if (r.includes('CHAPTER_BUDGET_EXHAUSTED')) {
+    return 'Đạt trần ngân sách request của chương';
+  }
   if (r.includes('CONTENT_BLOCKED') || r.includes('SAFETY') || r.includes('bộ lọc an toàn')) {
     return 'Vi phạm bộ lọc an toàn';
   }
@@ -200,6 +212,8 @@ export async function executeSingleChapterTranslation({
 
   let currentKeyIndex = startKeyIndex;
   let firstDraft = '';
+  const chapterBudget = createChapterRequestBudget(getStoredChapterRequestBudget());
+  let budgetSkippedStage = false;
   const waitLogHistory = new Map<string, { timestamp: number; waitSec: number }>();
   const WAIT_LOG_COALESCE_WINDOW_MS = 3_000;
 
@@ -337,7 +351,13 @@ export async function executeSingleChapterTranslation({
         : 'Gemini API cá nhân';
       addLog(`${logPrefix} Đang dịch thô trực tiếp qua ${providerNote} (Giai đoạn 1)...${useProcessedForPhase1 ? ' (Sử dụng văn bản đã quét từ điển)' : ''}`, 'gemini');
     }
-    let rawData: { rawTranslation: string; discoveredEntities?: DiscoveredEntity[]; successKeyIndex?: number; isPartial?: boolean };
+    let rawData: {
+      rawTranslation: string;
+      discoveredEntities?: DiscoveredEntity[];
+      successKeyIndex?: number;
+      isPartial?: boolean;
+      budgetExhausted?: boolean;
+    };
 
     try {
       rawData = await translateRawDirect({
@@ -352,6 +372,7 @@ export async function executeSingleChapterTranslation({
         startKeyIndex: currentKeyIndex,
         enableSegmentTranslation,
         signal,
+        requestBudget: chapterBudget,
         ...(effectiveContinuity ? { continuity: effectiveContinuity } : {}),
         onWaitStatus: createWaitLogger('GĐ1'),
         onSplitRetry: (info) => {
@@ -404,6 +425,9 @@ export async function executeSingleChapterTranslation({
     );
     hasFreshRaw = true;
     rawHasPartialFallback = Boolean(rawData.isPartial);
+    if (rawData.budgetExhausted) {
+      budgetSkippedStage = true;
+    }
     if (typeof rawData.successKeyIndex === 'number') {
       currentKeyIndex = rawData.successKeyIndex;
     }
@@ -450,6 +474,16 @@ export async function executeSingleChapterTranslation({
   let lastPolishIsPartial = false;
   addLog(`${logPrefix} Kích hoạt chu trình mài giũa văn phong (${polishCycles} lượt)...`, 'info');
   for (let j = 1; j <= polishCycles; j++) {
+    if (chapterBudget.isExhausted()) {
+      const snap = chapterBudget.getSnapshot();
+      addLog(
+        `${logPrefix} [Ngân sách request] Đạt trần (${snap.usedRequests}/${snap.maxRequests}) trước GĐ2 Lượt ${j} — bảo lưu bản hiện tại và đánh dấu cần rà soát.`,
+        'warn'
+      );
+      budgetSkippedStage = true;
+      lastPolishIsPartial = true;
+      break;
+    }
     const strategy = getPolishStrategyForRound(j, polishCycles);
     const shouldExtract = isExtractionDuringTranslationEnabled && j === 1;
     if (j === 1 && isExtractionDuringTranslationEnabled) {
@@ -457,7 +491,12 @@ export async function executeSingleChapterTranslation({
     }
 
     addLog(`${logPrefix} Biên tập chuốt chữ trực tiếp Lần ${j}/${polishCycles} [${strategy.stageName}]...`, 'gemini');
-    let polishData: { polishedTranslation?: string; successKeyIndex?: number; isPartial?: boolean };
+    let polishData: {
+      polishedTranslation?: string;
+      successKeyIndex?: number;
+      isPartial?: boolean;
+      budgetExhausted?: boolean;
+    };
     const handoffIssues =
       j === 1
         ? rawComplianceIssues.filter(
@@ -480,6 +519,7 @@ export async function executeSingleChapterTranslation({
         isExtractionEnabled: shouldExtract,
         enableSegmentTranslation,
         signal,
+        requestBudget: chapterBudget,
         roundIndex: j,
         totalRounds: polishCycles,
         ...(handoffIssues.length > 0 ? { complianceIssuesToFix: handoffIssues } : {}),
@@ -574,6 +614,9 @@ export async function executeSingleChapterTranslation({
       sanitizedChapterTitle
     );
     lastPolishIsPartial = Boolean(polishData.isPartial);
+    if (polishData.budgetExhausted) {
+      budgetSkippedStage = true;
+    }
 
     // Kiểm tra độ tương đồng và phát hiện hội tụ từ lượt 2 trở đi
     if (j > 1 && previousRoundText) {
@@ -613,7 +656,14 @@ export async function executeSingleChapterTranslation({
   // ── GIAI ĐOẠN 3: Kiểm duyệt chất lượng AI trực tiếp (Critique Phase) ──
   let detectedQaIssues: DirectQaCritiqueIssue[] = [];
   let qaRunSucceeded = false;
-  if (enableAiQaCritique) {
+  if (enableAiQaCritique && chapterBudget.isExhausted()) {
+    const snap = chapterBudget.getSnapshot();
+    addLog(
+      `${logPrefix} [Ngân sách request] Đạt trần (${snap.usedRequests}/${snap.maxRequests}) trước GĐ3 QA — bỏ qua kiểm duyệt AI và đánh dấu cần rà soát.`,
+      'warn'
+    );
+    budgetSkippedStage = true;
+  } else if (enableAiQaCritique) {
     addLog(`${logPrefix} [Kiểm duyệt AI] Bắt đầu rà soát thẩm định chất lượng bản dịch...`, 'info');
     try {
       const qaData = await qaCritiqueDirect({
@@ -627,6 +677,7 @@ export async function executeSingleChapterTranslation({
         model: selectedModel,
         startKeyIndex: currentKeyIndex,
         signal,
+        requestBudget: chapterBudget,
         onWaitStatus: createWaitLogger('GĐ3 QA'),
       });
 
@@ -655,7 +706,14 @@ export async function executeSingleChapterTranslation({
         const repairableCritical = detectedQaIssues.filter(
           (i) => i.severity === 'critical' && (typeof i.paragraphIndex === 'number' || i.type === 'omission')
         );
-        if (repairableCritical.length > 0) {
+        if (repairableCritical.length > 0 && chapterBudget.isExhausted()) {
+          const snap = chapterBudget.getSnapshot();
+          addLog(
+            `${logPrefix} [Ngân sách request] Đạt trần (${snap.usedRequests}/${snap.maxRequests}) trước sửa QA — bỏ qua sửa tự động và đánh dấu cần rà soát.`,
+            'warn'
+          );
+          budgetSkippedStage = true;
+        } else if (repairableCritical.length > 0) {
           addLog(
             `${logPrefix} [Sửa đoạn QA] Bắt đầu 1 lượt tự động sửa ${repairableCritical.length} lỗi nghiêm trọng...`,
             'info'
@@ -673,6 +731,7 @@ export async function executeSingleChapterTranslation({
               model: selectedModel,
               startKeyIndex: currentKeyIndex,
               signal,
+              requestBudget: chapterBudget,
               chapterTitle: chapter.title,
               onWaitStatus: createWaitLogger('Sửa QA'),
             });
@@ -800,7 +859,12 @@ export async function executeSingleChapterTranslation({
     qaRunSucceeded,
     unresolvedCriticals,
   });
-  const hasPartialFallback = finalFallbackEval.isPartialFallback;
+  const budgetSnapshot = chapterBudget.getSnapshot();
+  const budgetCappedChapter = budgetSnapshot.isExhausted && budgetSkippedStage;
+  const hasPartialFallback = finalFallbackEval.isPartialFallback || budgetCappedChapter;
+  const extraReasons = budgetCappedChapter
+    ? [`Đạt trần ngân sách request (${budgetSnapshot.usedRequests}/${budgetSnapshot.maxRequests})`]
+    : [];
 
   const finalTranslatedText = cleanPolished || cleanRaw;
   const defectClassification = classifyChapterDefect({
@@ -811,6 +875,7 @@ export async function executeSingleChapterTranslation({
     executionSucceeded: true,
     chapterStatus: updatedFullChapter.status,
     chapterTitle: chapter.title,
+    ...(extraReasons.length > 0 ? { extraReasons } : {}),
   });
   const reviewEntry = buildChapterReviewEntry({
     chapterId: chapter.id,
@@ -818,6 +883,22 @@ export async function executeSingleChapterTranslation({
     sourceText: chapter.sourceText,
     translatedText: finalTranslatedText,
     classification: defectClassification,
+  });
+
+  // Feature 185 (US4): Ghi nhận hiệu quả sử dụng request theo ngày PST
+  const recoveryRequests = Object.values(budgetSnapshot.recoveryByCause).reduce(
+    (sum, n) => sum + n,
+    0
+  );
+  requestEfficiencyTracker.recordChapterUsage({
+    chapterId: chapter.id,
+    chapterTitle: chapter.title,
+    timestamp: Date.now(),
+    requestsUsed: budgetSnapshot.usedRequests,
+    recoveryRequests,
+    recoveryByCause: budgetSnapshot.recoveryByCause,
+    budgetExhausted: budgetCappedChapter,
+    usedSinoFallback: rawHasPartialFallback,
   });
 
   addLog(`${logPrefix} Đã biên phiên dịch hoàn chỉnh chương: ${chapter.title}`, 'success');

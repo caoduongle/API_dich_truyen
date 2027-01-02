@@ -15,6 +15,8 @@ import {
   runDeterministicTranslationChecks,
   mergeAndDeduplicateQaIssues,
 } from '../services/translation/translationValidation';
+import { createChapterRequestBudget } from '../services/translation/requestBudget';
+import { getStoredChapterRequestBudget } from '../utils/requestBudgetStorage';
 import { repairChapterCriticalIssuesDirect } from '../services/translation/targetedRepair';
 import { analyzeStructureParity } from '../services/translation/structureParity';
 import {
@@ -738,6 +740,7 @@ export function useWorkspaceState({
       if (requestSeq !== rawRequestSeqRef.current || controller.signal.aborted) {
         return;
       }
+      const chapterBudget = createChapterRequestBudget(getStoredChapterRequestBudget());
       const data = await translateRawDirect({
         text: effectiveSourceText,
         rawSourceText: effectiveSourceText,
@@ -749,6 +752,7 @@ export function useWorkspaceState({
         model: selectedModel,
         enableSegmentTranslation,
         signal: controller.signal,
+        requestBudget: chapterBudget,
         ...(continuity ? { continuity } : {}),
       });
       if (requestSeq !== rawRequestSeqRef.current || controller.signal.aborted) {
@@ -852,6 +856,7 @@ export function useWorkspaceState({
               (iss) => iss.type === 'terminology' || iss.type === 'pronoun' || iss.type === 'raw_leak'
             )
           : [];
+      const chapterBudget = createChapterRequestBudget(getStoredChapterRequestBudget());
       const data = await polishTranslationDirect({
         sourceText: effectiveSourceText,
         rawTranslation: textToPolish,
@@ -867,6 +872,7 @@ export function useWorkspaceState({
         roundIndex: currentRound,
         totalRounds: 2,
         signal: controller.signal,
+        requestBudget: chapterBudget,
         ...(handoffIssues.length > 0 ? { complianceIssuesToFix: handoffIssues } : {}),
         ...(continuity ? { continuity } : {}),
       });

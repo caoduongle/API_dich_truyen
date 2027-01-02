@@ -11,7 +11,50 @@ import {
   GlossaryType,
   QaIssueType,
 } from '../../types';
-import type { GeminiWaitStatusInfo } from '../gemini/types';
+import type { GeminiWaitStatusInfo, ProviderAttemptInfo } from '../gemini/types';
+
+export type TranslationFailureCause =
+  | 'output_truncated'
+  | 'content_blocked'
+  | 'transient_service'
+  | 'malformed_format'
+  | 'leftover_han'
+  | 'paragraph_mismatch'
+  | 'chunk_overwrite'
+  | 'empty_unknown';
+
+export type ChapterBudgetStage = 'raw' | 'polish' | 'qa' | 'repair';
+
+export interface ChapterRequestBudgetSnapshot {
+  maxRequests: number;
+  usedRequests: number;
+  remainingRequests: number;
+  isExhausted: boolean;
+  exhaustedReason?: string;
+  recoveryByCause: Record<TranslationFailureCause, number>;
+  rejectedContentCount: number;
+  stageBreakdown: Record<ChapterBudgetStage, number>;
+}
+
+export interface IChapterRequestBudget {
+  readonly maxRequests: number;
+  canSpend: (count?: number) => boolean;
+  isExhausted: () => boolean;
+  recordProviderAttempt: (
+    stage: ChapterBudgetStage,
+    recoveryCause?: TranslationFailureCause
+  ) => void;
+  hasRejectedContent: (text: string) => boolean;
+  markContentRejected: (text: string) => void;
+  getSnapshot: () => ChapterRequestBudgetSnapshot;
+  buildProviderHooks: (
+    stage: ChapterBudgetStage,
+    callerRecoveryCause?: TranslationFailureCause
+  ) => {
+    canAttemptProviderCall: () => boolean;
+    onProviderAttempt: (info: ProviderAttemptInfo) => void;
+  };
+}
 
 export interface ContinuityContext {
   /** 1-2 đoạn văn tiếng Trung cuối cùng của phân đoạn hoặc chương liền trước (tối đa 350 ký tự) */
@@ -159,9 +202,11 @@ export interface DirectRawTranslationParams {
   onSplitRetry?: (info: SplitRetryEventInfo) => void;
   onWaitStatus?: (info: GeminiWaitStatusInfo) => void;
   isRetry?: boolean;
+  surgicalAttempted?: boolean;
   maxDepth?: number;
   concurrencyLimit?: number;
   cumulativeTimeoutMs?: number;
+  requestBudget?: IChapterRequestBudget;
 }
 
 export interface DirectRawTranslationResult {
@@ -169,6 +214,7 @@ export interface DirectRawTranslationResult {
   discoveredEntities: DiscoveredEntity[];
   successKeyIndex: number;
   isPartial?: boolean;
+  budgetExhausted?: boolean;
   telemetry?: SplitBranchTelemetry;
 }
 
@@ -198,6 +244,7 @@ export interface DirectPolishTranslationParams {
   maxDepth?: number;
   concurrencyLimit?: number;
   cumulativeTimeoutMs?: number;
+  requestBudget?: IChapterRequestBudget;
 }
 
 export interface DirectPolishTranslationResult {
@@ -205,6 +252,7 @@ export interface DirectPolishTranslationResult {
   discoveredEntities?: DiscoveredEntity[];
   successKeyIndex: number;
   isPartial?: boolean;
+  budgetExhausted?: boolean;
   telemetry?: SplitBranchTelemetry;
 }
 
@@ -220,6 +268,7 @@ export interface DirectQaCritiqueParams {
   startKeyIndex?: number;
   signal?: AbortSignal;
   onWaitStatus?: (info: GeminiWaitStatusInfo) => void;
+  requestBudget?: IChapterRequestBudget;
 }
 
 export interface DirectQaCritiqueIssue {
